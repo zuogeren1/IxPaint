@@ -1,0 +1,624 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>像素画生成器</title>
+<style>
+* { margin:0; padding:0; box-sizing:border-box; }
+body { font-family: system-ui, sans-serif; background: #1a1a2e; color: #eee; min-height: 100vh; }
+.container { max-width: 1100px; margin: 0 auto; padding: 16px; }
+
+/* 顶部工具栏 */
+.toolbar { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; padding: 10px 0; }
+.toolbar button, .toolbar .btn { padding: 6px 14px; border: 1px solid #444; border-radius: 4px; background: #2a2a3e; color: #eee; cursor: pointer; font-size: 13px; }
+.toolbar button:hover { background: #3a3a5e; }
+.toolbar button.primary { background: #4a90d9; border-color: #4a90d9; }
+.toolbar button.danger { background: #c0392b; border-color: #c0392b; }
+.toolbar label { font-size: 12px; color: #aaa; }
+.toolbar input[type=number] { width: 55px; padding: 4px 6px; background: #2a2a3e; border: 1px solid #444; border-radius: 4px; color: #eee; font-size: 13px; text-align: center; }
+.toolbar select { padding: 5px 8px; background: #2a2a3e; border: 1px solid #444; border-radius: 4px; color: #eee; font-size: 12px; }
+
+/* 主区域: 左侧画布 + 右侧调色板 */
+.main { display: flex; gap: 16px; }
+.editor-panel { flex: 1; display: flex; flex-direction: column; align-items: center; }
+.palette-panel { width: 220px; }
+
+/* 画布 */
+#pixelCanvas { image-rendering: pixelated; border: 1px solid #555; cursor: crosshair; max-width: 100%; }
+.canvas-wrap { position: relative; }
+
+/* 调色板 */
+.palette-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 2px; }
+.palette-swatch { aspect-ratio: 1; border: 1px solid #444; cursor: pointer; border-radius: 2px; }
+.palette-swatch:hover { border-color: #fff; }
+.palette-swatch.active { border: 2px solid #ff0; box-shadow: 0 0 6px #ff0; }
+
+/* 预览导航器 */
+.nav-preview { margin-top: 10px; }
+.nav-preview canvas { image-rendering: pixelated; border: 1px solid #555; width: 100%; }
+
+/* 裁剪弹窗 */
+.modal-overlay { display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.85); z-index: 1000; justify-content: center; align-items: center; }
+.modal-overlay.show { display: flex; }
+.modal { background: #222; border-radius: 8px; padding: 16px; max-width: 90vw; max-height: 90vh; display: flex; flex-direction: column; gap: 10px; }
+.modal-title { font-size: 15px; font-weight: bold; }
+.crop-area { position: relative; overflow: hidden; background: #111; border: 1px solid #555; cursor: grab; }
+.crop-area:active { cursor: grabbing; }
+.crop-area img { display: block; position: absolute; user-select: none; -webkit-user-drag: none; pointer-events: none; }
+.crop-grid-overlay { position: absolute; inset: 0; pointer-events: none; }
+/* 裁剪选框 */
+#cropBox { position: absolute; border: 2px dashed #00e5ff; z-index: 5; cursor: move; display: none; }
+#cropBox .handle { position: absolute; width: 10px; height: 10px; background: #00e5ff; border: 1px solid #000; z-index: 6; }
+#cropBox .handle.nw { top:-5px; left:-5px; cursor:nw-resize; }
+#cropBox .handle.ne { top:-5px; right:-5px; cursor:ne-resize; }
+#cropBox .handle.sw { bottom:-5px; left:-5px; cursor:sw-resize; }
+#cropBox .handle.se { bottom:-5px; right:-5px; cursor:se-resize; }
+#cropBox .handle.n { top:-5px; left:50%; margin-left:-5px; cursor:n-resize; }
+#cropBox .handle.s { bottom:-5px; left:50%; margin-left:-5px; cursor:s-resize; }
+#cropBox .handle.w { top:50%; left:-5px; margin-top:-5px; cursor:w-resize; }
+#cropBox .handle.e { top:50%; right:-5px; margin-top:-5px; cursor:e-resize; }
+.modal-controls { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+.modal-controls label { font-size: 12px; color: #aaa; }
+.modal-controls input[type=range] { width: 100px; }
+.modal-btns { display: flex; gap: 8px; justify-content: flex-end; }
+.modal-btns button { padding: 6px 18px; border-radius: 4px; border: 1px solid #555; cursor: pointer; font-size: 13px; }
+.btn-confirm { background: #4a90d9; color: #fff; border-color: #4a90d9 !important; }
+.btn-cancel { background: #333; color: #ccc; }
+
+/* 提示 */
+.toast { position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%); background: #333; color: #fff; padding: 8px 20px; border-radius: 6px; font-size: 13px; z-index: 2000; opacity: 0; transition: opacity 0.3s; pointer-events: none; }
+.toast.show { opacity: 1; }
+</style>
+</head>
+<body>
+<div class="container">
+  <div class="toolbar">
+    <button class="primary" onclick="doImport()">导入图片</button>
+    <button onclick="doClear()">清空</button>
+    <button onclick="doUndo()">撤销</button>
+    <label>格数</label>
+    <input type="number" id="gridSize" value="24" min="4" max="200" onchange="resizeGrid(parseInt(this.value)||24)">
+    <label>色数</label>
+    <input type="number" id="colorLimit" value="40" min="4" max="64" onchange="this.value=Math.max(4,Math.min(64,parseInt(this.value)||40));rePixelate()">
+    <label>抖动</label>
+    <select id="ditherMode" onchange="rePixelate()">
+      <option value="fs">Floyd-Steinberg</option>
+      <option value="none">无</option>
+      <option value="atkinson">Atkinson</option>
+    </select>
+    <button class="primary" onclick="doExport()">导出 PNG</button>
+    <span style="font-size:11px;color:#888;" id="statusText">24×24 | 0 色</span>
+  </div>
+
+  <div class="main">
+    <div class="editor-panel">
+      <div class="canvas-wrap">
+        <canvas id="pixelCanvas"></canvas>
+      </div>
+    </div>
+    <div class="palette-panel">
+      <div style="font-size:12px;color:#aaa;margin-bottom:4px;">调色板 — 点击选色</div>
+      <div class="palette-grid" id="paletteGrid"></div>
+      <div class="nav-preview">
+        <canvas id="navCanvas" width="24" height="24"></canvas>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- 裁剪弹窗 -->
+<div class="modal-overlay" id="cropOverlay">
+  <div class="modal">
+    <div class="modal-title">裁剪图片</div>
+    <div class="crop-area" id="cropArea">
+      <img id="cropImg" draggable="false">
+      <div id="cropBox">
+        <div class="handle nw" data-dir="nw"></div><div class="handle ne" data-dir="ne"></div>
+        <div class="handle sw" data-dir="sw"></div><div class="handle se" data-dir="se"></div>
+        <div class="handle n" data-dir="n"></div><div class="handle s" data-dir="s"></div>
+        <div class="handle w" data-dir="w"></div><div class="handle e" data-dir="e"></div>
+      </div>
+      <canvas class="crop-grid-overlay" id="cropGridOverlay"></canvas>
+    </div>
+    <div class="modal-controls">
+      <label>缩放</label>
+      <input type="range" id="cropZoom" min="10" max="500" value="100" oninput="updateCropZoom(this.value)">
+      <span style="font-size:11px;color:#aaa;" id="cropZoomVal">100%</span>
+    </div>
+    <div class="modal-btns">
+      <button class="btn-cancel" onclick="closeCrop()">取消</button>
+      <button class="btn-confirm" onclick="applyCrop()">确认</button>
+    </div>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<input type="file" id="fileInput" accept="image/*" style="display:none" onchange="loadImage(event)">
+
+<script>
+// ============ 调色板 ============
+const PALETTE = ['#212121','#adadad','#e1ded6','#ffffff','#d32f36','#9c0a00','#d60c4a','#e6968d','#fe9875','#f7d0c0','#fcefea','#fbf6e8','#dcd2c8','#e2ceab','#d56322','#d48c42','#f29900','#f9c933','#fce499','#b3b47a','#c1d972','#6c6e00','#b19155','#a98f74','#aa9228','#3f2b12','#74491f','#534658','#2a2446','#394599','#5a459d','#baa3d7','#b6bcdf','#a9acbe','#63abb9','#b4d2dc','#91d8e6','#47aea0','#b6d3c8','#273864'];
+const PALETTE_RGB = PALETTE.map(h => [parseInt(h.slice(1,3),16), parseInt(h.slice(3,5),16), parseInt(h.slice(5,7),16)]);
+
+// ============ 状态 ============
+let gridSize = 24;
+let pixelData = [];     // [y][x] = '#rrggbb'
+let activeColor = PALETTE[0];
+let undoStack = [];
+let cellPx = 24;        // 显示像素大小
+
+// ============ 初始化 ============
+function init() {
+  buildPalette();
+  resizeGrid(24);
+}
+function buildPalette() {
+  const g = document.getElementById('paletteGrid');
+  g.innerHTML = '';
+  PALETTE.forEach((hex, i) => {
+    const sw = document.createElement('div');
+    sw.className = 'palette-swatch';
+    sw.style.background = hex;
+    sw.title = hex;
+    if (hex === activeColor) sw.classList.add('active');
+    sw.onclick = () => { activeColor = hex; buildPalette(); };
+    g.appendChild(sw);
+  });
+}
+
+function resizeGrid(n) {
+  gridSize = Math.max(4, Math.min(200, n));
+  document.getElementById('gridSize').value = gridSize;
+  saveSnapshot();
+  const old = pixelData;
+  pixelData = [];
+  for (let y = 0; y < gridSize; y++) {
+    pixelData[y] = [];
+    for (let x = 0; x < gridSize; x++) {
+      pixelData[y][x] = (old[y] && old[y][x]) ? old[y][x] : '#ffffff';
+    }
+  }
+  render();
+}
+
+// ============ 渲染 ============
+function render() {
+  const canvas = document.getElementById('pixelCanvas');
+  const size = gridSize;
+  cellPx = Math.max(4, Math.min(40, Math.floor(700 / size)));
+  canvas.width = size * cellPx;
+  canvas.height = size * cellPx;
+  const ctx = canvas.getContext('2d');
+  ctx.imageSmoothingEnabled = false;
+
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      ctx.fillStyle = pixelData[y][x];
+      ctx.fillRect(x * cellPx, y * cellPx, cellPx, cellPx);
+    }
+  }
+  // 网格线
+  ctx.strokeStyle = 'rgba(128,128,128,0.3)';
+  ctx.lineWidth = 0.5;
+  for (let i = 0; i <= size; i++) {
+    ctx.beginPath(); ctx.moveTo(i * cellPx, 0); ctx.lineTo(i * cellPx, canvas.height); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(0, i * cellPx); ctx.lineTo(canvas.width, i * cellPx); ctx.stroke();
+  }
+  renderNav();
+  updateStatus();
+}
+
+function renderNav() {
+  const nav = document.getElementById('navCanvas');
+  nav.width = gridSize;
+  nav.height = gridSize;
+  const ctx = nav.getContext('2d');
+  for (let y = 0; y < gridSize; y++)
+    for (let x = 0; x < gridSize; x++)
+      { ctx.fillStyle = pixelData[y][x]; ctx.fillRect(x, y, 1, 1); }
+}
+
+function updateStatus() {
+  const colors = new Set();
+  for (let y = 0; y < gridSize; y++)
+    for (let x = 0; x < gridSize; x++)
+      colors.add(pixelData[y][x]);
+  document.getElementById('statusText').textContent =
+    gridSize + '\xD7' + gridSize + ' | ' + colors.size + ' 色';
+}
+
+// ============ 绘制 ============
+document.addEventListener('DOMContentLoaded', () => {
+  init();
+  const c = document.getElementById('pixelCanvas');
+  let drawing = false;
+  c.addEventListener('mousedown', e => { drawing = true; paint(e); });
+  c.addEventListener('mousemove', e => { if (drawing) paint(e); });
+  c.addEventListener('mouseup', () => { if (drawing) { drawing = false; saveSnapshot(); } });
+  c.addEventListener('mouseleave', () => { if (drawing) { drawing = false; saveSnapshot(); } });
+});
+
+function paint(e) {
+  const c = document.getElementById('pixelCanvas');
+  const rect = c.getBoundingClientRect();
+  const mx = e.clientX - rect.left, my = e.clientY - rect.top;
+  const x = Math.floor(mx / cellPx), y = Math.floor(my / cellPx);
+  if (x >= 0 && x < gridSize && y >= 0 && y < gridSize) {
+    pixelData[y][x] = activeColor;
+    render();
+  }
+}
+
+// ============ 撤销 ============
+function saveSnapshot() {
+  undoStack.push(pixelData.map(r => r.slice()));
+  if (undoStack.length > 50) undoStack.shift();
+}
+function doUndo() {
+  if (undoStack.length < 2) return;
+  undoStack.pop();
+  const prev = undoStack[undoStack.length - 1];
+  pixelData = prev.map(r => r.slice());
+  render();
+}
+
+// ============ 清空 ============
+function doClear() {
+  saveSnapshot();
+  for (let y = 0; y < gridSize; y++)
+    for (let x = 0; x < gridSize; x++)
+      pixelData[y][x] = '#ffffff';
+  render();
+}
+
+// ============ 导出 ============
+function doExport() {
+  const c = document.createElement('canvas');
+  c.width = gridSize; c.height = gridSize;
+  const ctx = c.getContext('2d');
+  for (let y = 0; y < gridSize; y++)
+    for (let x = 0; x < gridSize; x++)
+      { ctx.fillStyle = pixelData[y][x]; ctx.fillRect(x, y, 1, 1); }
+  const a = document.createElement('a');
+  a.download = gridSize + 'x' + gridSize + '.png';
+  a.href = c.toDataURL('image/png');
+  a.click();
+  toast('Exported ' + gridSize + '\xD7' + gridSize);
+}
+
+// ============ 导入 & 裁剪(框选模式) ============
+let cropImage = null;
+let cropZoomVal = 100;
+let cropX = 0, cropY = 0;
+let cropPanDragging = false, cropPanMX = 0, cropPanMY = 0, cropPanSX = 0, cropPanSY = 0;
+let cropBoxDragging = false, cropBoxResizing = false;
+let cropBoxDir = '', cropBoxOrig = null, cropBoxMX = 0, cropBoxMY = 0;
+let lastImportSrc = null; // 缓存上次导入的原始像素,切换抖动时即时重算
+
+function doImport() { document.getElementById('fileInput').click(); }
+
+function loadImage(e) {
+  const file = e.target.files[0];
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = ev => {
+    cropImage = new Image();
+    cropImage.onload = () => {
+      const area = document.getElementById('cropArea');
+      const aw = Math.min(800, window.innerWidth - 80);
+      const ah = Math.min(500, window.innerHeight - 200);
+      area.style.width = aw + 'px'; area.style.height = ah + 'px';
+      const scale = Math.min(aw / cropImage.width, ah / cropImage.height);
+      cropZoomVal = Math.round(scale * 100);
+      cropX = (aw - cropImage.width * scale) / 2;
+      cropY = (ah - cropImage.height * scale) / 2;
+      document.getElementById('cropZoom').value = cropZoomVal;
+      document.getElementById('cropZoomVal').textContent = cropZoomVal + '%';
+      document.getElementById('cropOverlay').classList.add('show');
+      initCropBox();
+      renderCrop();
+    };
+    cropImage.src = ev.target.result;
+  };
+  reader.readAsDataURL(file);
+  e.target.value = '';
+}
+
+function initCropBox() {
+  const area = document.getElementById('cropArea');
+  const box = document.getElementById('cropBox');
+  if (!area || !box) return;
+  const aw = area.clientWidth, ah = area.clientHeight;
+  const margin = Math.round(Math.min(aw, ah) * 0.08);
+  const size = Math.min(aw, ah) - margin * 2;
+  box.style.left = ((aw - size) / 2) + 'px';
+  box.style.top = ((ah - size) / 2) + 'px';
+  box.style.width = size + 'px';
+  box.style.height = size + 'px';
+  box.style.display = 'block';
+}
+
+function getBoxRect() {
+  const box = document.getElementById('cropBox');
+  return {
+    l: parseInt(box.style.left) || 0,
+    t: parseInt(box.style.top) || 0,
+    w: parseInt(box.style.width) || 100,
+    h: parseInt(box.style.height) || 100
+  };
+}
+
+function renderCrop() {
+  if (!cropImage) return;
+  const img = document.getElementById('cropImg');
+  const s = cropZoomVal / 100;
+  img.src = cropImage.src;
+  img.style.width = (cropImage.width * s) + 'px';
+  img.style.height = (cropImage.height * s) + 'px';
+  img.style.left = cropX + 'px';
+  img.style.top = cropY + 'px';
+  // grid overlay inside crop box
+  const overlay = document.getElementById('cropGridOverlay');
+  const area = document.getElementById('cropArea');
+  const box = document.getElementById('cropBox');
+  overlay.width = area.clientWidth; overlay.height = area.clientHeight;
+  overlay.style.width = area.clientWidth + 'px';
+  overlay.style.height = area.clientHeight + 'px';
+  const ctx = overlay.getContext('2d');
+  ctx.clearRect(0, 0, overlay.width, overlay.height);
+  if (box.style.display !== 'none') {
+    const r = getBoxRect();
+    const gs = gridSize;
+    ctx.strokeStyle = 'rgba(0,229,255,0.3)';
+    ctx.lineWidth = 0.5;
+    for (let i = 1; i < gs; i++) {
+      const px = r.l + (r.w * i / gs);
+      ctx.beginPath(); ctx.moveTo(px, r.t); ctx.lineTo(px, r.t + r.h); ctx.stroke();
+      const py = r.t + (r.h * i / gs);
+      ctx.beginPath(); ctx.moveTo(r.l, py); ctx.lineTo(r.l + r.w, py); ctx.stroke();
+    }
+  }
+}
+
+function updateCropZoom(v) {
+  if (!cropImage) return;
+  const oldS = cropZoomVal / 100;
+  cropZoomVal = parseInt(v);
+  const newS = cropZoomVal / 100;
+  const area = document.getElementById('cropArea');
+  const cx = area.clientWidth / 2, cy = area.clientHeight / 2;
+  cropX = cx - (cx - cropX) * (newS / oldS);
+  cropY = cy - (cy - cropY) * (newS / oldS);
+  document.getElementById('cropZoomVal').textContent = cropZoomVal + '%';
+  renderCrop();
+}
+
+// ---- 鼠标事件: 图片拖拽 + 选框拖拽/缩放 ----
+document.addEventListener('DOMContentLoaded', () => {
+  const area = document.getElementById('cropArea');
+  area.addEventListener('mousedown', e => {
+    if (!cropImage) return;
+    const rect = area.getBoundingClientRect();
+    const mx = e.clientX - rect.left, my = e.clientY - rect.top;
+    const dir = e.target.dataset ? e.target.dataset.dir : '';
+    const box = document.getElementById('cropBox');
+    if (dir) {
+      // Resize crop box
+      cropBoxResizing = true; cropBoxDir = dir;
+      cropBoxMX = mx; cropBoxMY = my;
+      cropBoxOrig = getBoxRect();
+      e.preventDefault(); e.stopPropagation();
+    } else if (box.style.display !== 'none') {
+      const r = getBoxRect();
+      if (mx >= r.l && mx <= r.l + r.w && my >= r.t && my <= r.t + r.h) {
+        // Drag crop box
+        cropBoxDragging = true;
+        cropBoxMX = mx; cropBoxMY = my;
+        cropBoxOrig = r;
+        e.preventDefault(); e.stopPropagation();
+      } else {
+        // Pan image
+        cropPanDragging = true;
+        cropPanMX = e.clientX; cropPanMY = e.clientY;
+        cropPanSX = cropX; cropPanSY = cropY;
+      }
+    } else {
+      cropPanDragging = true;
+      cropPanMX = e.clientX; cropPanMY = e.clientY;
+      cropPanSX = cropX; cropPanSY = cropY;
+    }
+  });
+  window.addEventListener('mousemove', e => {
+    const area = document.getElementById('cropArea');
+    const box = document.getElementById('cropBox');
+    if (cropPanDragging) {
+      cropX = cropPanSX + (e.clientX - cropPanMX);
+      cropY = cropPanSY + (e.clientY - cropPanMY);
+      renderCrop();
+    } else if (cropBoxDragging) {
+      const rect = area.getBoundingClientRect();
+      const mx = e.clientX - rect.left, my = e.clientY - rect.top;
+      let nl = Math.max(0, Math.min(cropBoxOrig.l + mx - cropBoxMX, area.clientWidth - cropBoxOrig.w));
+      let nt = Math.max(0, Math.min(cropBoxOrig.t + my - cropBoxMY, area.clientHeight - cropBoxOrig.h));
+      box.style.left = nl + 'px'; box.style.top = nt + 'px';
+      renderCrop();
+    } else if (cropBoxResizing) {
+      const rect = area.getBoundingClientRect();
+      const mx = e.clientX - rect.left, my = e.clientY - rect.top;
+      const aw = area.clientWidth, ah = area.clientHeight;
+      let nl = cropBoxOrig.l, nt = cropBoxOrig.t, nw = cropBoxOrig.w;
+      const dir = cropBoxDir;
+      if (dir.includes('e')) nw = Math.max(20, Math.min(cropBoxOrig.w + mx - cropBoxMX, aw - nl));
+      if (dir.includes('w')) { nl = Math.max(0, cropBoxOrig.l + mx - cropBoxMX); nw = cropBoxOrig.w + (cropBoxOrig.l - nl); }
+      if (dir.includes('s')) { const nh = Math.max(20, Math.min(cropBoxOrig.h + my - cropBoxMY, ah - nt)); nw = nh; }
+      if (dir.includes('n')) { nt = Math.max(0, cropBoxOrig.t + my - cropBoxMY); nw = cropBoxOrig.h + (cropBoxOrig.t - nt); }
+      nw = Math.max(20, Math.min(nw, aw - nl, ah - nt));
+      box.style.left = nl + 'px'; box.style.top = nt + 'px';
+      box.style.width = nw + 'px'; box.style.height = nw + 'px';
+      renderCrop();
+    }
+  });
+  window.addEventListener('mouseup', () => {
+    cropPanDragging = false; cropBoxDragging = false; cropBoxResizing = false; cropBoxDir = '';
+  });
+  // Wheel zoom (zoom toward mouse)
+  area.addEventListener('wheel', e => {
+    e.preventDefault();
+    if (!cropImage) return;
+    const rect = area.getBoundingClientRect();
+    const mx = e.clientX - rect.left, my = e.clientY - rect.top;
+    const oldS = cropZoomVal / 100;
+    const nz = Math.max(10, Math.min(500, cropZoomVal + (e.deltaY > 0 ? -15 : 15)));
+    const newS = nz / 100;
+    cropX = mx - (mx - cropX) * (newS / oldS);
+    cropY = my - (my - cropY) * (newS / oldS);
+    cropZoomVal = nz;
+    document.getElementById('cropZoom').value = nz;
+    document.getElementById('cropZoomVal').textContent = nz + '%';
+    renderCrop();
+  }, { passive: false });
+});
+
+function closeCrop() {
+  document.getElementById('cropOverlay').classList.remove('show');
+  cropImage = null;
+}
+
+function applyCrop() {
+  if (!cropImage) return;
+  const r = getBoxRect();
+  const scale = cropZoomVal / 100;
+  const imgSX = (r.l - cropX) / scale;
+  const imgSY = (r.t - cropY) / scale;
+  const imgSW = r.w / scale;
+
+  const off = document.createElement('canvas');
+  off.width = gridSize; off.height = gridSize;
+  const ctx = off.getContext('2d');
+  ctx.drawImage(cropImage, imgSX, imgSY, imgSW, imgSW, 0, 0, gridSize, gridSize);
+
+  const imageData = ctx.getImageData(0, 0, gridSize, gridSize);
+  const pixels = imageData.data;
+  const colorLimit = parseInt(document.getElementById('colorLimit').value);
+  const dither = document.getElementById('ditherMode').value;
+  const quantColors = PALETTE_RGB.slice(0, Math.min(PALETTE_RGB.length, colorLimit));
+
+  const src = [];
+  for (let y = 0; y < gridSize; y++) {
+    src[y] = [];
+    for (let x = 0; x < gridSize; x++) {
+      const i = (y * gridSize + x) * 4;
+      src[y][x] = [pixels[i], pixels[i+1], pixels[i+2]];
+    }
+  }
+  lastImportSrc = src;
+  rePixelate();
+  closeCrop();
+}
+
+// 像素化(src→调色板+抖动→pixelData),可由 applyCrop 或参数变更触发
+function rePixelate() {
+  if (!lastImportSrc) return;
+  const src = lastImportSrc;
+  const colorLimit = parseInt(document.getElementById('colorLimit').value);
+  const dither = document.getElementById('ditherMode').value;
+  const quantColors = PALETTE_RGB.slice(0, Math.min(PALETTE_RGB.length, colorLimit));
+
+  function nearest(rgb) {
+    let best = 0, bestD = Infinity;
+    for (let i = 0; i < quantColors.length; i++) {
+      const q = quantColors[i];
+      const d = (rgb[0]-q[0])**2 + (rgb[1]-q[1])**2 + (rgb[2]-q[2])**2;
+      if (d < bestD) { bestD = d; best = i; }
+    }
+    return best;
+  }
+
+  const result = src.map(r => r.map(c => c.slice()));
+  if (dither === 'fs' || dither === 'atkinson') {
+    const dists = dither === 'fs'
+      ? [[1,0,7/16],[0,1,5/16],[1,1,1/16],[-1,1,3/16]]
+      : [[1,0,1/8],[2,0,1/8],[0,1,1/8],[1,1,1/8],[0,2,1/8],[-1,1,1/8],[-2,1,1/8],[-1,2,1/8]];
+    for (let y = 0; y < gridSize; y++) {
+      for (let x = 0; x < gridSize; x++) {
+        const old = result[y][x], idx = nearest(old), q = quantColors[idx];
+        result[y][x] = q.slice();
+        const err = [old[0]-q[0], old[1]-q[1], old[2]-q[2]];
+        for (const [dx, dy, w] of dists) {
+          const nx = x + dx, ny = y + dy;
+          if (nx >= 0 && nx < gridSize && ny >= 0 && ny < gridSize)
+            for (let k = 0; k < 3; k++) result[ny][nx][k] += err[k] * w;
+        }
+      }
+    }
+  }
+
+  saveSnapshot();
+  pixelData = [];
+  for (let y = 0; y < gridSize; y++) {
+    pixelData[y] = [];
+    for (let x = 0; x < gridSize; x++) {
+      const rgb = dither === 'none' ? quantColors[nearest(result[y][x])] : result[y][x];
+      pixelData[y][x] = '#' + rgb.map(c => ('0' + Math.max(0, Math.min(255, Math.round(c))).toString(16)).slice(-2)).join('');
+    }
+  }
+  render();
+  toast('Imported ' + gridSize + '\xD7' + gridSize);
+}
+
+// ============ 拖拽上传 ============
+document.addEventListener('DOMContentLoaded', () => {
+  const body = document.body;
+  let dragCounter = 0;
+  ['dragenter', 'dragover', 'dragleave', 'drop'].forEach(evt => {
+    body.addEventListener(evt, e => { e.preventDefault(); e.stopPropagation(); });
+  });
+  body.addEventListener('dragenter', () => {
+    dragCounter++;
+    if (dragCounter === 1) body.style.outline = '3px dashed #4a90d9';
+  });
+  body.addEventListener('dragleave', () => {
+    dragCounter--;
+    if (dragCounter === 0) body.style.outline = '';
+  });
+  body.addEventListener('drop', e => {
+    body.style.outline = ''; dragCounter = 0;
+    const file = e.dataTransfer.files[0];
+    if (file && file.type.startsWith('image/')) {
+      const reader = new FileReader();
+      reader.onload = ev => {
+        cropImage = new Image();
+        cropImage.onload = () => {
+          const area = document.getElementById('cropArea');
+          const aw = Math.min(800, window.innerWidth - 80);
+          const ah = Math.min(500, window.innerHeight - 200);
+          area.style.width = aw + 'px'; area.style.height = ah + 'px';
+          const scale = Math.min(aw / cropImage.width, ah / cropImage.height);
+          cropZoomVal = Math.round(scale * 100);
+          cropX = (aw - cropImage.width * scale) / 2;
+          cropY = (ah - cropImage.height * scale) / 2;
+          document.getElementById('cropZoom').value = cropZoomVal;
+          document.getElementById('cropZoomVal').textContent = cropZoomVal + '%';
+          document.getElementById('cropOverlay').classList.add('show');
+          initCropBox(); renderCrop();
+        };
+        cropImage.src = ev.target.result;
+      };
+      reader.readAsDataURL(file);
+    }
+  });
+});
+
+// ============ Toast ============
+function toast(msg) {
+  const t = document.getElementById('toast');
+  t.textContent = msg;
+  t.classList.add('show');
+  clearTimeout(t._tid);
+  t._tid = setTimeout(() => t.classList.remove('show'), 1500);
+}
+</script>
+</body>
+</html>

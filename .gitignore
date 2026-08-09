@@ -1,0 +1,16 @@
+# Project-specific
+CLAUDE.md
+config.json
+
+# Data files (not tracked)
+img/
+output/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# IDE
+.vscode/
+.idea/
