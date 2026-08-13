@@ -2,9 +2,14 @@
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 
-CONFIG_PATH = Path(__file__).parent / "config.json"
+if getattr(sys, "frozen", False):
+    # PyInstaller 单 exe：config.json 放 exe 同目录（打包时作为外部数据，不写进 _MEIPASS）
+    CONFIG_PATH = Path(sys.executable).parent / "config.json"
+else:
+    CONFIG_PATH = Path(__file__).parent / "config.json"
 
 DEFAULT_CONFIG = {
     "canvas": {

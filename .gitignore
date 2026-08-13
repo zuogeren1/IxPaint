@@ -2,6 +2,9 @@
 CLAUDE.md
 config.json
 
+# Tool data (local only)
+.zcode/
+
 # Data files (not tracked)
 img/
 output/
@@ -20,6 +23,9 @@ Arknights-*.exe
 __pycache__/
 *.pyc
 *.pyo
+
+# Runtime logs
+gui.log
 
 # IDE
 .vscode/

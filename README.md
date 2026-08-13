@@ -7,6 +7,11 @@
 ## 功能
 
 - **颜色映射**：图片每像素 → 40 色调色板最近色（KD-Tree）
+- **GUI（`python -m gui`）**：
+  - 拖入/打开任意尺寸图片 → 缩放 24×24 → 调色板映射预览（缩放模式/采样/**抖动**可调）
+  - **像素画涂色**：单击调色板选色后，点击/拖动 24×24 格子本地编辑
+  - **一键自动填色**：管理员提权子进程复用 CLI 填色流程，进度显示在游戏叠加层
+  - 配置可视化编辑、游戏定位调试视图
 - **两种绘制模式**：
   - **手动引导**（默认）：黄框高亮当前颜色需要绘制的格子，红框标记调色板当前色位置，实时进度提示
   - **自动填色**（`--auto`）：程序自动滚动调色板选色、滑动填格、检测进度，全程无需人工
@@ -22,12 +27,33 @@
 ## 安装
 
 ```bash
-pip install pillow opencv-python numpy scipy mss windows-capture
+pip install pillow opencv-python numpy scipy mss windows-capture pyside6
 ```
 
 无其他依赖（输入注入用系统 API，无需额外驱动/库）。
 
-## 使用
+## GUI（预览 / 配置 / 调试）
+
+```bash
+python -m gui        # 开发模式
+# 打包后直接运行 exe（单文件，无需 Python）
+```
+
+三个页签：
+
+- **预览**：拖入或打开任意尺寸图片 → 左列选项面板选择缩放模式（等比白底 / 拉伸）、采样（像素画 / 平滑）、**抖动**（Floyd-Steinberg 误差扩散，模拟更多颜色层次）→ 实时显示 24×24 调色板映射结果；单击调色板选色后可**点击/拖动格子涂色**（本地编辑）；保存缩放图/映射图供 CLI 填色
+- **配置**：config.json 可视化编辑——调色板 40 色点击改色（改色即时同步预览页）、画布默认色、UID 排除区域、输入参数（点击/滑动/滚动）
+- **调试**：实时显示游戏窗口截图与画布/调色板定位框（WGC 捕获，自动刷新），点击截图反算格子 5 点采样颜色
+
+### 自动填色（GUI 内一键启动）
+
+预览页左列「**自动填色**」按钮：以**管理员权限**启动独立填色子进程（UAC 提权），
+进度显示在游戏内**叠加层**（与 CLI 一致），F8 全局可停。
+
+> **权限分工（UIPI）**：GUI 用**普通权限**运行（管理员权限下系统会拦截从资源管理器
+> 拖放文件，且 GUI 本身不需要管理员）。自动填色按钮会自动弹 UAC 提权，不影响 GUI。
+
+## CLI
 
 ```bash
 python cli.py 图片路径.png            # 手动引导绘制（默认）
@@ -35,7 +61,16 @@ python cli.py 图片路径.png --auto     # 自动填色
 python cli.py 图片路径.png -t 文字     # 文字转像素图（fusion-pixel-font）
 ```
 
-**注意**：图片须已缩放到 **24×24**（缩放请使用其他工具/GUI 完成）。
+**注意**：CLI 的图片须已缩放到 **24×24**（可用 GUI 预览页保存映射图，或用任意工具缩放）。
+
+### 打包单 exe（PyInstaller）
+
+```bash
+pip install pyinstaller
+pyinstaller -F -n IxPaint main.py --collect-all PySide6
+# 产物 exe 支持多模式：普通运行=GUI；exe --fill <png> = 填色子进程（自动填色按钮内部调用）
+# config.json 放 exe 同目录（打包后作为外部数据读取）
+```
 
 ### 手动引导（默认）
 
@@ -84,12 +119,22 @@ python cli.py 图片路径.png -t 文字     # 文字转像素图（fusion-pixel
 
 ```
 IxPaint/
-├── core/          # 纯逻辑：调色板、颜色映射、绘制计划
+├── core/          # 纯逻辑：调色板、颜色映射（含缩放/抖动）、绘制计划
 ├── vision/        # 屏幕：捕获、定位、判定、输入注入、自动填色、叠加层
 │   ├── input.py   # 鼠标注入（SetCursorPos/SendInput）+ F8 停止键
 │   └── autofill.py# 自动填色编排（滚动选色、滑动填格、校验修复）
-├── cli.py         # 入口：python cli.py <图片路径> [--auto]
-├── config.py      # 配置读写
+├── gui/           # GUI（PySide6）：预览涂色、配置编辑、调试视图、自动填色
+│   ├── preview.py       # 预览页（缩放/抖动/涂色/一键填色入口）
+│   ├── config_editor.py # 配置页
+│   ├── debug_view.py    # 调试页（WGC 截图 + 定位框）
+│   ├── fill.py          # 自动填色提权子进程（runas + 进程监视）
+│   ├── layout.py        # 布局常量（layout_tuner/HTML 编辑器回填）
+│   ├── log.py           # 调试日志（控制台 + gui.log）
+│   └── pixel_grid.py    # 像素格/缩略图控件
+├── main.py        # 单 exe 多模式入口（无参=GUI；--fill <png>=填色子进程）
+├── cli.py         # 命令行入口：python cli.py <图片路径> [--auto]
+├── config.py      # 配置读写（打包后读 exe 同目录 config.json）
 ├── config.json    # 运行时配置
+├── tests/         # 单测（缩放/抖动等核心逻辑）
 └── img/           # 标定素材
 ```
