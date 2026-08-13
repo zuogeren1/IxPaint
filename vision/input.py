@@ -165,13 +165,15 @@ class Mouse:
              on_step=None) -> None:
         """按住左键沿 points 拖动（连续填色：画布支持拖动连填时一次填多格）。
 
-        起点按住 → 逐点 move（每点间隔 interval）→ 松开。on_step 每格回调
-        （自动填色的 F8 停止检查）。**finally 保证松开左键**——on_step 抛
-        异常（StopRequested）时按钮不会残留按住状态。
+        起点 move 后按下 → 逐点 on_step(*pt) + move（每点间隔 interval）→ 松开。
+        on_step(x, y) 每格回调一次（含起点，可做 F8 停止检查/实时进度更新）。
+        **finally 保证松开左键**——on_step 抛异常（StopRequested）时按钮不残留。
         """
         if not points:
             return
         self.move(*points[0])
+        if on_step:
+            on_step(*points[0])
         down = MOUSEINPUT()
         down.dwFlags = MOUSEEVENTF_LEFTDOWN
         self._send(down)
@@ -179,11 +181,9 @@ class Mouse:
         try:
             for pt in points[1:]:
                 if on_step:
-                    on_step()
+                    on_step(*pt)
                 self.move(*pt)
                 time.sleep(interval)
-            if on_step:
-                on_step()
         finally:
             up = MOUSEINPUT()
             up.dwFlags = MOUSEEVENTF_LEFTUP

@@ -201,44 +201,51 @@ class AutoFiller:
                 pass
 
     @staticmethod
-    def _split_runs(values: list[int]) -> list[list[int]]:
-        """排序列切成连续段（相邻差 1 为连续；有间隔断开）。"""
-        values = sorted(values)
-        segs, cur = [], [values[0]]
-        for v in values[1:]:
-            if v == cur[-1] + 1:
-                cur.append(v)
-            else:
-                segs.append(cur)
-                cur = [v]
-        segs.append(cur)
-        return segs
+    def _snake_segments(cells: list[tuple[int, int]]) -> list[list[tuple[int, int]]]:
+        """连通块一次拖完：DFS 回溯蛇形路径。
 
-    @staticmethod
-    def _fill_segments(cells: list[tuple[int, int]]) -> list[list[tuple[int, int]]]:
-        """待填格切分为拖动段：横向（按行）+ 纵向（按列）两种切法取段数少的。
-
-        横向段：同行相邻列（c 差 1）合并，纵向拖动连填；纵向段：同列相邻行
-        （r 差 1）合并，竖向拖动连填。**有间隔必须断开**——拖动经过非目标格
-        会误填。取段数少的方向：细长竖直区域（1 列×N 行）横向切=N 个单格，
-        纵向切=1 段；大块区域两种段数接近任取。
+        从最左上格出发沿相邻目标格深度遍历；无未访问邻居时**回溯**（拖动
+        重复经过已访问格——同色重填无副作用，只经过集合内格绝不误填非目标
+        格）。**段数 = 连通分量数**：连通块（L 形/十字/3×3）= 1 段一次拖完，
+        分离块各 1 段。每步 4 邻格移动，不斜穿。
         """
-        from collections import defaultdict
-
-        by_row: dict[int, list[int]] = defaultdict(list)
-        by_col: dict[int, list[int]] = defaultdict(list)
-        for (r, c) in cells:
-            by_row[r].append(c)
-            by_col[c].append(r)
-        h_segs: list[list[tuple[int, int]]] = []
-        for r in sorted(by_row):
-            for cs in AutoFiller._split_runs(by_row[r]):
-                h_segs.append([(r, c) for c in cs])
-        v_segs: list[list[tuple[int, int]]] = []
-        for c in sorted(by_col):
-            for rs in AutoFiller._split_runs(by_col[c]):
-                v_segs.append([(r, c) for r in rs])
-        return h_segs if len(h_segs) <= len(v_segs) else v_segs
+        cells = set(cells)
+        segments: list[list[tuple[int, int]]] = []
+        while cells:
+            start = min(cells)  # 最左上格
+            path: list[tuple[int, int]] = [start]
+            visited: set[tuple[int, int]] = {start}
+            cur = start
+            while True:
+                nxt = None
+                for dr, dc in ((0, 1), (1, 0), (0, -1), (-1, 0)):
+                    cand = (cur[0] + dr, cur[1] + dc)
+                    if cand in cells and cand not in visited:
+                        nxt = cand
+                        break
+                if nxt is not None:
+                    visited.add(nxt)
+                    path.append(nxt)
+                    cur = nxt
+                else:
+                    # 回溯：在 path 里找还有未访问邻居的格 p，沿原路径逐格走回
+                    # （每步相邻；经过的已访问格同色重填无害）
+                    target = None
+                    for i in range(len(path) - 2, -1, -1):
+                        p = path[i]
+                        if any((p[0] + dr, p[1] + dc) in cells
+                               and (p[0] + dr, p[1] + dc) not in visited
+                               for dr, dc in ((0, 1), (1, 0), (0, -1), (-1, 0))):
+                            target = i
+                            break
+                    if target is None:
+                        break  # 本连通块走完
+                    for k in range(len(path) - 2, target - 1, -1):
+                        path.append(path[k])  # 逐格回退到 target
+                    cur = path[target]
+            cells -= visited
+            segments.append(path)
+        return segments
 
     def _fill_group(self, cells, rgb, color_index: int | None = None) -> None:
         """整组填色（滑动填色 + 点击）。填前先抓一帧，跳过已填正确（=目标色）的格子。
@@ -247,8 +254,8 @@ class AutoFiller:
         只可判"是否画了"，不可判颜色）。错误颜色的格子不判红——反正会被
         覆盖。跳过的格子计入已完成进度。
 
-        填格：`_fill_segments` 把待填格切成横向/纵向连续段**拖动**连填
-        （画布支持拖动，方向自动取优），单格照常点击。
+        填格：`_snake_segments` 把待填格切成蛇形路径**拖动**连填（连通块一次
+        拖完，画布支持拖动），单格照常点击。
         """
         self._check_window_visible()
         self.mouse.move(*self.park)  # 光标移开，避免遮挡检查采样
@@ -264,18 +271,27 @@ class AutoFiller:
         total = len(cells)
         self.progress_cb(done, total)
         drag_interval = float(self.cfg.get("drag_interval", 0.02))
-        for seg in self._fill_segments(pending):
+        for seg in self._snake_segments(pending):
             self._check_stop()
             if len(seg) == 1:
                 (r, c) = seg[0]
                 cx, cy = cur.cell_center(r, c)
                 self.mouse.click(cx, cy)
+                done += 1
             else:
-                # 连续段：按住拖动连填（每格一步 + F8 检查）
+                # 连续段：按住拖动连填，每格实时更新进度
+                # （按段内已拖过唯一坐标计——蛇形路径含回溯重复格）
                 pts = [cur.cell_center(r, c) for (r, c) in seg]
-                self.mouse.drag(pts, interval=drag_interval, on_step=self._check_stop)
+                filled_pts = set()
+
+                def step(x, y):
+                    self._check_stop()
+                    filled_pts.add((x, y))
+                    self.progress_cb(done + len(filled_pts), total)
+
+                self.mouse.drag(pts, interval=drag_interval, on_step=step)
+                done += len(filled_pts)
             self.mouse.move(*self.park)  # 移开格子，避免光标遮住画布/缩略图
-            done += len(seg)
             self.progress_cb(done, total)
 
     # ---------------- 校验修复 ----------------

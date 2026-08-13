@@ -6,6 +6,9 @@ config.json
 img/
 output/
 
+# Dev/debug scripts (local only)
+debug/
+
 # Font files (download separately)
 font_*.ttf
 *.zip
