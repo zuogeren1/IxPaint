@@ -33,6 +33,13 @@ DEFAULT_CONFIG = {
             "#91d8e6", "#47aea0", "#b6d3c8", "#273864",
         ],
     },
+    "input": {
+        # 自动填色（--auto）参数
+        "click_interval": 0.04,   # 两次点击间延迟（秒，默认 40ms）
+        "drag_interval": 0.02,    # 滑动填色：每格拖动间隔（秒，画布拖动连填）
+        "scroll_step": 120,       # 每档滚轮 delta（正=向上）
+        "scroll_count": 20,       # 到顶/到底固定滚动档数（不逐档判断，效率优先）
+    },
     "window_process": "Arknights.exe",
 }
 

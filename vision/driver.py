@@ -7,9 +7,32 @@ import numpy as np
 from core.palette import Palette
 from vision.capture import ScreenCapture
 from vision.locate import CanvasInfo, PaletteInfo, find_canvas, find_navigator, find_palette
-from vision.locate import sample_cell_from_nav
+from vision.locate import find_palette_frame, sample_cell_from_nav
 from vision.judgment import color_close, find_swatch_rect, sample_cell_points
 from vision.win32 import find_game_window_by_process, set_dpi_aware
+
+
+def cell_filled(shot, canvas, nav_rect, offx: int, offy: int, r: int, c: int,
+                default_rgb: tuple[int, int, int] = (255, 255, 255)) -> bool:
+    """单格判定：该格是否已填色。
+
+    导航器缩略图采样优先（不受画布光标遮挡）：非白=已填；但缩略图模糊可能
+    把相邻格颜色渗入白格 → 非白时画布 5 点白色检查兜底（任一接近默认色=未填）。
+    边缘格（缩略图内容被边框裁剪）/无导航器 → 画布判白兜底。
+    与 wait_for_group_filled 的逐格判定逻辑一致，供自动填色复用。
+    """
+    edge_r, edge_c = {0, canvas.rows - 1}, {0, canvas.cols - 1}
+
+    def canvas_white() -> bool:
+        pts = sample_cell_points(shot, canvas, offx, offy, r, c)
+        return any(color_close(p, default_rgb, tol=18) for p in pts)
+
+    if nav_rect is not None and r not in edge_r and c not in edge_c:
+        nav_rgb = sample_cell_from_nav(shot, nav_rect, r, c)
+        if not color_close(nav_rgb, (255, 255, 255), tol=22):
+            return not canvas_white()
+        return False
+    return not canvas_white()
 
 
 class Driver:
@@ -35,6 +58,10 @@ class Driver:
         self._canvas: CanvasInfo | None = None
         # 导航器区域缓存（画布缩略图，边框 #19fcff）
         self._nav_rect: tuple | None = None
+        # 调色盘面板区域缓存（find_palette_frame 边框定位结果，滚动不变）
+        self._palette_frame: tuple | None = None
+        # 最近一次截图偏移（shot 坐标 → 屏幕坐标）
+        self._last_off: tuple[int, int] = (0, 0)
         # 导航器→画布偏移关系（首次同时定位成功时记录；边框被遮挡时用导航器推导）
         self._nav_canvas_rel: tuple | None = None
 
@@ -54,9 +81,11 @@ class Driver:
             try:
                 shot, offset = self.cap.grab_window(hwnd)
                 if shot is not None and shot.size > 0:
+                    self._last_off = offset
                     return shot, offset
             except Exception:
                 pass
+        self._last_off = (0, 0)
         return self.cap.grab_full(), (0, 0)
 
     def _offset_canvas(self, canvas: CanvasInfo | None, offx: int, offy: int) -> CanvasInfo | None:
@@ -115,10 +144,54 @@ class Driver:
         return canvas, palette
 
     def _locate_palette(self, shot: np.ndarray) -> PaletteInfo | None:
-        """定位调色板：优先在画布右侧区域搜索，避免全屏 UI 噪声。"""
-        if self._canvas is not None:
-            return find_palette(shot, self._canvas, known_rgb=self._known_rgb)
-        return find_palette(shot, None, known_rgb=self._known_rgb)
+        """定位调色板：优先在画布右侧区域搜索，避免全屏 UI 噪声。
+
+        边框优先：调色盘面板边框（顶 #2c2c2c / 底 #2a2a2a）恒定不变，
+        滚动只裁切内容色块——先用 find_palette_frame 定位面板区域（并缓存，
+        滚动后顶/底行色块被裁剪导致轮廓法失败时用缓存区域兜底），再在区域内
+        找色块网格（区域内放宽尺寸，容忍裁剪的半截色块）。
+        """
+        # 1. 定位/刷新面板边框（缓存存在时优先，面板位置滚动后不变）
+        frame = self._palette_frame or find_palette_frame(shot, self._canvas)
+        if frame is not None:
+            self._palette_frame = frame
+        # 2. 区域内找色块（缓存帧失败时回退无区域全搜）
+        for f in (frame, None):
+            pal = find_palette(shot, self._canvas, known_rgb=self._known_rgb, frame=f)
+            if pal is not None:
+                return pal
+        return None
+
+    def palette_frame_screen(self) -> tuple[int, int, int, int] | None:
+        """调色盘面板边框（屏幕坐标）——frame 是 shot 坐标，须加最近偏移。"""
+        fr = self._palette_frame
+        if fr is None:
+            return None
+        ox, oy = self._last_off
+        return (fr[0] + ox, fr[1] + oy, fr[2] + ox, fr[3] + oy)
+
+    def palette_visible_range(self, pal: PaletteInfo | None) -> tuple[int, int] | None:
+        """可见色块行 → 调色板绝对行号 (起始, 结束)。
+
+        每行用第一个命中色在已知调色板中定位绝对行号（列位置须一致），
+        供自动填色判断目标色块在可见区域上方还是下方（决定滚动方向）。
+        """
+        if pal is None:
+            return None
+        rows = []
+        for row_colors in pal.colors:
+            for c, bgr in enumerate(row_colors):
+                if bgr is None:
+                    continue
+                rgb = (int(bgr[2]), int(bgr[1]), int(bgr[0]))
+                for i, pc in enumerate(self.palette.colors):
+                    if color_close(pc, rgb, tol=20) and i % self.columns == c:
+                        rows.append(i // self.columns)
+                        break
+                break  # 每行只需第一个命中色定位绝对行号
+        if not rows:
+            return None
+        return min(rows), max(rows)
 
     def wait_for_group_filled(
         self,
@@ -180,31 +253,12 @@ class Driver:
             # 判定：导航器缩略图判"是否画了"（不受光标遮挡）。
             # 非白=已填(green)，白=未画(yellow)。不做颜色验证，不判错误(red)。
             # TODO: 未来加回错误检测（需要校准画布涂色偏差和相近色容差）。
-            nav_white_tol = 22  # 导航器初筛(缩略图模糊宽容),画布二次确认兜底
-            edge = {0, 23}
-
-            def canvas_white(r, c) -> bool:
-                pts = sample_cell_points(shot, cur, offx, offy, r, c)
-                return any(color_close(p, default_rgb, tol=18) for p in pts)
-
             greens, still = [], []
             for (r, c) in cur_cells:
-                if nav_rect is not None and r not in edge and c not in edge:
-                    nav_rgb = sample_cell_from_nav(shot, nav_rect, r, c)
-                    if not color_close(nav_rgb, (255, 255, 255), tol=nav_white_tol):
-                        # 导航器判已填 → 画布二次确认(缩略图模糊可能把相邻格颜色渗入白格)
-                        if not canvas_white(r, c):
-                            greens.append((r, c))
-                        else:
-                            still.append((r, c))
-                    else:
-                        still.append((r, c))
+                if cell_filled(shot, cur, nav_rect, offx, offy, r, c, default_rgb):
+                    greens.append((r, c))
                 else:
-                    # 边缘格 / 无导航器 → 画布判白兜底
-                    if canvas_white(r, c):
-                        still.append((r, c))
-                    else:
-                        greens.append((r, c))
+                    still.append((r, c))
             remaining = set(still)
             done = len(greens)
             if done != last_done:
@@ -246,21 +300,50 @@ class Driver:
                 time.sleep(0.05)
         return not remaining
 
-    def verify_and_wait(
+    def _verify_frame(self, shot, cur, nav_rect, grid_targets, default_rgb, offx=0, offy=0):
+        """单帧校验：返回错误格字典 {color_index: [(r,c),...]}（空=全对）。"""
+        edge = {0, 23}
+        errors: dict[int, list[tuple[int, int]]] = {}
+        for (r, c), tgt_idx in grid_targets.items():
+            tgt_rgb = self.palette.colors[tgt_idx]
+            if r in edge or c in edge or nav_rect is None:
+                pts = sample_cell_points(shot, cur, offx, offy, r, c)
+                t_tol = int(self.palette.safe_tol(tgt_rgb, tgt_idx))
+                if t_tol >= 12 and not any(
+                    color_close(p, tgt_rgb, tol=t_tol) for p in pts
+                ):
+                    if tgt_rgb != default_rgb or not any(
+                        color_close(p, default_rgb, tol=18) for p in pts
+                    ):
+                        errors.setdefault(tgt_idx, []).append((r, c))
+            else:
+                nav_rgb = sample_cell_from_nav(shot, nav_rect, r, c)
+                if color_close(nav_rgb, (255, 255, 255), tol=22):
+                    if tgt_rgb != default_rgb:
+                        errors.setdefault(tgt_idx, []).append((r, c))
+                    continue
+                pts = sample_cell_points(shot, cur, offx, offy, r, c)
+                t_tol = int(self.palette.safe_tol(tgt_rgb, tgt_idx))
+                if t_tol >= 12 and not any(
+                    color_close(p, tgt_rgb, tol=t_tol) for p in pts
+                ):
+                    errors.setdefault(tgt_idx, []).append((r, c))
+        return errors
+
+    def verify_pass(
         self,
         canvas: CanvasInfo,
         grid_targets: dict,
         default_rgb: tuple[int, int, int] = (255, 255, 255),
         palette_pos_cb=None,
         state_cb=None,
-    ) -> None:
-        """全部绘制完成后持续轮询校验，高亮错误格+调色板，直到 Enter。
+    ):
+        """单轮校验。返回：{} 通过 | errors 未通过（已高亮~1s，交修复） | None 用户 Enter 中止。
 
-        每 0.5s 刷新一次，调色板位置实时跟踪。state_cb 接收错误格字典。
+        每 0.5s 一帧；连续 2 帧无错误 → 通过；检测到错误 → 高亮展示约 1s 后
+        返回错误列表（cli 据此自动修复后重新校验）；按 Enter 返回 None 中止。
         """
-        print("  校验中（按 Enter 结束）...")
-        edge = {0, 23}
-
+        print("  校验中（错误将自动修复，按 Enter 可中止）...")
         import threading
         done = threading.Event()
 
@@ -274,6 +357,62 @@ class Driver:
         t = threading.Thread(target=wait_key, daemon=True)
         t.start()
 
+        clean_frames = 0
+        while True:
+            shot, (offx, offy) = self._grab_with_canvas()
+            cur = find_canvas(shot) or canvas
+            nav_rect = self._nav_rect or find_navigator(shot)
+            errors = self._verify_frame(shot, cur, nav_rect, grid_targets, default_rgb)
+            if state_cb:
+                state_cb(errors)
+            # 调色板红框实时跟踪（取第一个错误色）
+            if errors and palette_pos_cb:
+                first_idx = next(iter(errors))
+                tgt_rgb = self.palette.colors[first_idx]
+                pal = self._locate_palette(shot)
+                palette_pos_cb(find_swatch_rect(pal, tgt_rgb, offx, offy)
+                               if pal is not None else None)
+            if not errors:
+                clean_frames += 1
+                if clean_frames >= 2:
+                    return {}
+            else:
+                clean_frames = 0
+                time.sleep(0.8)  # 高亮展示约 1s，让 cli 看到错误后自动修复
+                return errors
+            if done.is_set():
+                return None  # 用户按 Enter 中止
+            time.sleep(0.5)
+
+    def verify_and_wait(
+        self,
+        canvas: CanvasInfo,
+        grid_targets: dict,
+        default_rgb: tuple[int, int, int] = (255, 255, 255),
+        palette_pos_cb=None,
+        state_cb=None,
+    ) -> None:
+        """全部绘制完成后持续轮询校验，高亮错误格+调色板。
+
+        每 0.5s 刷新一次，调色板位置实时跟踪。state_cb 接收错误格字典。
+        **校验通过（连续 2 帧无错误）自动结束**；有错误时持续轮询显示，
+        可按 Enter 提前中止（或修完再等自动通过）。
+        """
+        print("  校验中（全部通过后自动结束，按 Enter 可中止）...")
+        import threading
+        done = threading.Event()
+
+        def wait_key():
+            try:
+                input()
+            except Exception:
+                pass
+            done.set()
+
+        t = threading.Thread(target=wait_key, daemon=True)
+        t.start()
+
+        clean_frames = 0
         while not done.is_set():
             shot, (offx, offy) = self._grab_with_canvas()
             cur = find_canvas(shot)
@@ -281,31 +420,7 @@ class Driver:
                 cur = canvas
             nav_rect = self._nav_rect or find_navigator(shot)
 
-            errors: dict[int, list[tuple[int, int]]] = {}
-            for (r, c), tgt_idx in grid_targets.items():
-                tgt_rgb = self.palette.colors[tgt_idx]
-                if r in edge or c in edge or nav_rect is None:
-                    pts = sample_cell_points(shot, cur, offx, offy, r, c)
-                    t_tol = int(self.palette.safe_tol(tgt_rgb, tgt_idx))
-                    if t_tol >= 12 and not any(
-                        color_close(p, tgt_rgb, tol=t_tol) for p in pts
-                    ):
-                        if tgt_rgb != default_rgb or not any(
-                            color_close(p, default_rgb, tol=18) for p in pts
-                        ):
-                            errors.setdefault(tgt_idx, []).append((r, c))
-                else:
-                    nav_rgb = sample_cell_from_nav(shot, nav_rect, r, c)
-                    if color_close(nav_rgb, (255, 255, 255), tol=22):
-                        if tgt_rgb != default_rgb:
-                            errors.setdefault(tgt_idx, []).append((r, c))
-                        continue
-                    pts = sample_cell_points(shot, cur, offx, offy, r, c)
-                    t_tol = int(self.palette.safe_tol(tgt_rgb, tgt_idx))
-                    if t_tol >= 12 and not any(
-                        color_close(p, tgt_rgb, tol=t_tol) for p in pts
-                    ):
-                        errors.setdefault(tgt_idx, []).append((r, c))
+            errors = self._verify_frame(shot, cur, nav_rect, grid_targets, default_rgb, offx, offy)
 
             if state_cb:
                 state_cb(errors)
@@ -318,6 +433,13 @@ class Driver:
                 palette_pos_cb(find_swatch_rect(pal, tgt_rgb, offx, offy)
                                if pal is not None else None)
 
+            if not errors:
+                clean_frames += 1
+                if clean_frames >= 2:
+                    print("  校验通过，自动结束")
+                    break  # 连续 2 帧无错误 → 自动结束
+            else:
+                clean_frames = 0  # 还有错误 → 继续轮询
             time.sleep(0.5)
 
         if state_cb:

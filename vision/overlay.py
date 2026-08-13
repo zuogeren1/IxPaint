@@ -21,6 +21,8 @@ import tkinter as tk
 
 HL_PALETTE = "#ff4444"  # 调色板当前色高亮（红框）
 HL_CELL = "#ffff00"     # 画布目标格子高亮（黄框）
+FRAME_CANVAS = "#00e5ff"  # 画布定位框（青色）
+FRAME_PALETTE = "#00ff88"  # 调色板定位框（绿色，区别于画布青色/红框）
 
 # 透明 key 色：背景设为此色 → 完全透明（非画布区域透明，截图不污染游戏画面）
 # 注意：不能与调色板任何颜色/高亮色相同（调色板无 #010101）
@@ -73,13 +75,17 @@ class Overlay:
         self._cell_px = max(1, (canvas_rect[2] - canvas_rect[0]) // 24)
         # 画布边框（青色描边 + 四角标记，确认识别位置与游戏画布是否对齐）
         self.cv.create_rectangle(canvas_rect[0], canvas_rect[1], canvas_rect[2], canvas_rect[3],
-                                 outline="#00e5ff", width=2, tags="frame")
+                                 outline=FRAME_CANVAS, width=2, tags="frame")
         for (fx, fy) in ((0, 0), (1, 0), (0, 1), (1, 1)):
             cx = canvas_rect[0] if fx == 0 else canvas_rect[2]
             cy = canvas_rect[1] if fy == 0 else canvas_rect[3]
             d = 12
-            self.cv.create_line(cx - d * (1 if fx else -1), cy, cx, cy, width=4, fill="#00e5ff", tags="frame")
-            self.cv.create_line(cx, cy - d * (1 if fy else -1), cx, cy, width=4, fill="#00e5ff", tags="frame")
+            self.cv.create_line(cx - d * (1 if fx else -1), cy, cx, cy, width=4, fill=FRAME_CANVAS, tags="frame")
+            self.cv.create_line(cx, cy - d * (1 if fy else -1), cx, cy, width=4, fill=FRAME_CANVAS, tags="frame")
+
+        # 调色板定位框（绿色，显示程序识别到的调色板区域，排查定位偏差）
+        if palette_rect:
+            self._draw_palette_frame(palette_rect)
 
         self.root.update()  # 先创建窗口
         self._set_click_through()  # 再设穿透样式（窗口未创建时设置会被覆盖）
@@ -124,6 +130,10 @@ class Overlay:
         """动态设置调色板红框位置（滚动后色块移动，红框跟随）。None 清除。"""
         _STATE_QUEUE.put(("pal_hl", rect))
 
+    def set_palette_frame(self, rect: tuple[int, int, int, int] | None):
+        """动态设置调色板定位框（绿色，每次定位后刷新）。None 清除。"""
+        _STATE_QUEUE.put(("pal_frame", rect))
+
     def set_targets(self, grid_targets: dict, palette_colors: list):
         """在每格中心画一小块该格目标色。grid_targets = {(r,c): 调色板索引}。"""
         _STATE_QUEUE.put(("targets", grid_targets, palette_colors))
@@ -164,6 +174,8 @@ class Overlay:
                     self._draw_cells_state(item[1])
                 elif item[0] == "pal_hl":
                     self._draw_palette_highlight(item[1])
+                elif item[0] == "pal_frame":
+                    self._draw_palette_frame(item[1])
                 elif item[0] == "verify_errors":
                     self._draw_verify_errors(item[1])
                 elif item[0] == "notice":
@@ -237,6 +249,17 @@ class Overlay:
                                      outline="#ff2222", width=7, tags="pal_hl")
             self.cv.create_rectangle(x0 + 2, y0 + 2, x1 - 2, y1 - 2,
                                      outline="#ff8800", width=3, tags="pal_hl")
+
+    def _draw_palette_frame(self, rect: tuple[int, int, int, int] | None):
+        """调色板定位框（绿色）：程序识别到的调色板区域，排查定位偏差。
+
+        只描边不填充（填充会污染截图颜色匹配）。与画布青色框、红框高亮区分。
+        """
+        self.cv.delete("pal_frame")
+        if rect:
+            x0, y0, x1, y1 = rect
+            self.cv.create_rectangle(x0 - 2, y0 - 2, x1 + 2, y1 + 2,
+                                     outline=FRAME_PALETTE, width=3, tags="pal_frame")
 
     def _draw_notice(self, text: str | None):
         """画布顶部提示（小字，如：请滚动调色板）。"""

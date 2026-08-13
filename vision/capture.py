@@ -91,6 +91,12 @@ class ScreenCapture:
                 pass
             self._wgc = None
 
+    @staticmethod
+    def _to_bgr(shot) -> np.ndarray:
+        """mss ScreenShot → (H,W,3) BGR numpy 数组（BGRX 取前 3 通道）。"""
+        arr = np.asarray(shot)[:, :, :3]
+        return np.ascontiguousarray(arr)
+
     def grab_full(self) -> np.ndarray:
         """截全屏，返回 (H, W, 3) BGR。"""
         shot = self.sct.grab(self.sct.monitors[1])

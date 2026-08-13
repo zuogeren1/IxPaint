@@ -235,6 +235,23 @@ def _max_run_len(binary_1d) -> int:
     return best
 
 
+def _longest_run_span(flags) -> tuple[int, int] | None:
+    """一维布尔数组最长连续 True 段的 (起始, 结束) 索引；无命中返回 None。"""
+    best, start = None, None
+    n = len(flags)
+    for i in range(n):
+        if flags[i]:
+            if start is None:
+                start = i
+        elif start is not None:
+            if best is None or i - 1 - start > best[1] - best[0]:
+                best = (start, i - 1)
+            start = None
+    if start is not None and (best is None or n - 1 - start > best[1] - best[0]):
+        best = (start, n - 1)
+    return best
+
+
 def find_canvas_by_border(bgr_img: np.ndarray, expected: int = 25) -> CanvasInfo | None:
     """用画布边框（#7d7d7d 贯穿线）定位画布，区域 / 24 等分得格子。
 
@@ -482,20 +499,16 @@ def _fit_series(values: list[float], min_hits: int = 3, gap_hint: float | None =
     return [v for v in seq if hit_positions[0] <= v <= hit_positions[-1]]
 
 
-def find_palette(
+def find_palette_frame(
     bgr_img: np.ndarray,
     canvas: CanvasInfo | None = None,
-    expected_cols: int = 4,
-    known_rgb: list[tuple[int, int, int]] | None = None,
-    color_tol: int = 24,
-    spacing: float | None = None,
-) -> PaletteInfo | None:
-    """在截图中定位调色板色块网格。
+) -> tuple[int, int, int, int] | None:
+    """定位调色盘面板边框，返回屏幕坐标区域 (left, top, right, bottom)。
 
-    策略（轮廓法对低对比度色块不可靠 → 网格拟合）：
-    1. 在画布右侧区域找候选纯色方块（颜色须在已知调色板内）
-    2. 用间距众数（默认 126px）把候选中心拟合为等距网格（允许缺块）
-    3. 对网格交点逐格采样颜色
+    面板顶边色 #2c2c2c (44)、底边色 #2a2a2a (42)（BGR 同值灰）。
+    滚动只裁切色块内容行，边框始终完整可见——用边框锚定面板区域（固定），
+    之后在区域内查找色块；滚动后顶/底行色块被裁剪导致轮廓法失败时，
+    面板区域仍可定位，且作为滚动锚点（滚动只变内容、不变面板位置）。
     """
     offset_x = 0
     search = bgr_img
@@ -505,74 +518,320 @@ def find_palette(
         search = bgr_img[:, x0:]
 
     gray = cv2.cvtColor(search, cv2.COLOR_BGR2GRAY)
-    edges = cv2.Canny(gray, 60, 160)
-    contours, _ = cv2.findContours(edges, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+    h, w = gray.shape
+    mask = cv2.inRange(gray, 36, 50)  # 顶边 44 / 底边 42 附近
+    # 预筛：面板至少 ~2 个色块宽（~230px），贯穿横线才可能是边框
+    min_run = 200
 
-    centers, sizes = [], []
-    for cnt in contours:
-        x, y, w, h = cv2.boundingRect(cnt)
-        area = w * h
-        if not (5000 <= area <= 22000):
+    # 找贯穿面板宽度的水平条带行（顶/底边框是横贯线）
+    rows = []
+    for y in range(h):
+        if _max_run_len(mask[y] > 0) >= min_run:
+            rows.append(y)
+    if len(rows) < 2:
+        return None
+    # 相邻行聚类成条带
+    bands, cur = [], [rows[0]]
+    for y in rows[1:]:
+        if y - cur[-1] <= 3:
+            cur.append(y)
+        else:
+            bands.append(cur)
+            cur = [y]
+    bands.append(cur)
+    if len(bands) < 2:
+        return None
+    # 顶边 = 最上条带，底边 = 最下条带（面板上下边框）；内侧即面板边界
+    top = bands[0][-1]
+    bottom = bands[-1][0]
+    if bottom - top < 300:
+        return None
+    # 左右边界：顶边条带内 mask 命中的最长连续段（边框贯穿面板宽度）
+    span = None
+    for y in bands[0]:
+        s = _longest_run_span(mask[y] > 0)
+        if s is not None and (span is None or s[1] - s[0] > span[1] - span[0]):
+            span = s
+    if span is None:
+        return None
+    return (span[0] + offset_x, top, span[1] + offset_x, bottom)
+
+
+def _match_palette_color(bgr: tuple[int, int, int], known_rgb, color_tol: int) -> bool:
+    """采样 BGR 色是否与已知调色板任一色 ±tol 匹配。"""
+    rgb = (int(bgr[2]), int(bgr[1]), int(bgr[0]))
+    return any(all(abs(rgb[k] - c[k]) <= color_tol for k in range(3)) for c in known_rgb)
+
+
+def _scan_line(search, x0: int, x1: int, y: int, known_rgb, color_tol: int) -> list[tuple[int, int]]:
+    """水平扫描一行，返回命中色块段列表 (start, end)（段宽 ≥ 30px）。
+
+    真色块行：4 列色块 → ≥2 段；灰 UI 行/噪声行命中段少 → 调用方过滤。
+    """
+    segs, start = [], None
+    for x in range(x0 + 2, x1 - 2, 3):
+        hit = _match_palette_color(_sample_color(search, x, y, radius=2), known_rgb, color_tol)
+        if hit and start is None:
+            start = x
+        elif not hit and start is not None:
+            if x - start >= 30:
+                segs.append((start, x - 1))
+            start = None
+    if start is not None and x1 - 2 - start >= 30:
+        segs.append((start, x1 - 2))
+    return segs
+
+
+def _scan_palette_cells(search, fx0: int, fy0: int, fx1: int, fy1: int,
+                        known_rgb, color_tol: int):
+    """面板区域内颜色扫描：找色块行/列（替代 Canny 轮廓，对滚动裁剪的半截色块鲁棒）。
+
+    返回 (row_ys, col_xs, sw_w, sw_h) 或 None。
+    原理：色块是面板内唯一的纯色块（颜色 ∈ 调色板）——垂直采样线判行、
+    水平扫描判列。半截色块只要露出几像素就被采样到，不会被边框合并轮廓吞掉。
+
+    行过滤：垂直采样候选行须再通过水平扫描（≥2 个色块段）——面板顶部
+    灰色 UI（滚动条轨道/标题）会垂直命中深色系，但水平方向没有 4 列色块。
+    """
+    if fy1 - fy0 < 40 or fx1 - fx0 < 200:
+        return None
+
+    # 1. 垂直采样线（面板宽度内多相位），逐 y 判"该点色 ∈ 调色板"
+    lines = [int(fx0 + (fx1 - fx0) * t) for t in (0.15, 0.3, 0.45, 0.6, 0.75, 0.85)]
+    row_hits = []
+    for x in lines:
+        for y in range(fy0 + 3, fy1 - 3, 2):
+            if _match_palette_color(_sample_color(search, x, y, radius=2), known_rgb, color_tol):
+                row_hits.append(y)
+    if len(row_hits) < 10:
+        return None
+
+    # 2. 行聚类（连续命中段 → 色块行；半截行高可小到几像素）
+    # 阈值必须 < 行间空白：色块高 ~100、行距 ~110 → 行间空白 ~10px，
+    # 用 40 会把整面板所有行合并成一个 band（实测 sw_h=991 整面板高）。
+    ys = sorted(set(row_hits))
+    bands, cur = [], [ys[0]]
+    for y in ys[1:]:
+        if y - cur[-1] <= 8:
+            cur.append(y)
+        else:
+            bands.append(cur)
+            cur = [y]
+    bands.append(cur)
+
+    # 3. 每候选行中心水平扫描 → 色块段；先收集，后统一列对齐过滤
+    row_data = []  # (cy, 高度, 段列表)
+    for b in bands:
+        if len(b) < 4:
             continue
-        if not (85 <= w <= 140 and 85 <= h <= 140):
-            continue
-        if not (0.7 <= w / h <= 1.3):
-            continue
-        # 纯色校验：色块内部颜色应均匀
-        patch = search[y:y + h, x:x + w]
-        if float(patch.std()) > 28:
-            continue
-        # 颜色匹配：中心色必须在已知调色板 ±tol 内（排除滚动条/按钮等 UI）
-        if known_rgb:
-            center = _sample_color(search, x + w // 2, y + h // 2)
-            bgr = (center[2], center[1], center[0])
-            if not any(all(abs(bgr[k] - rgb[k]) <= color_tol for k in range(3)) for rgb in known_rgb):
+        cy = sum(b) // len(b)
+        segs = _scan_line(search, fx0, fx1, cy, known_rgb, color_tol)
+        if len(segs) < 2:
+            continue  # 非色块行（灰装饰/噪声）
+        row_data.append((cy, b[-1] - b[0] + 1, segs))
+    if not row_data:
+        return None
+
+    # 4. 标准列 = 被多数行共享的段中心位置。
+    #    真色块列每行都出现（~6 次）；伪行（面板顶部深灰元素带）的错位段
+    #    只被它自己命中（1 次）→ 不构成标准列。聚类阈值 30 会把偏 25-30px
+    #    的伪段并入真列簇，故用"出现次数 ≥ 半数行"而不是聚类均值判标准列。
+    from collections import Counter
+
+    col_count = Counter()
+    for _, _, segs in row_data:
+        seen = set()
+        for s, e in segs:
+            cx = (s + e) // 2
+            # 归并到最近已计数列（±20）
+            key = None
+            for c in list(col_count):
+                if abs(cx - c) <= 20:
+                    key = c
+                    break
+            if key is None:
+                key = cx
+            if key not in seen:
+                col_count[key] += 1
+                seen.add(key)
+    min_share = max(2, len(row_data) // 2)  # 至少半数行共享该列
+    std_cols = [c for c, n in col_count.items() if n >= min_share]
+    if not std_cols:
+        return None
+
+    # 5. 行过滤：段中心须命中标准列（±COL_ALIGN）——伪行全部段错位即被排除；
+    #    半截色块行（滚动裁剪）段位置仍在规则列上，不受影响。
+    COL_ALIGN = 25
+    rows_out, col_positions, widths, heights = [], [], [], []
+    for cy, h, segs in row_data:
+        hits = sum(1 for s, e in segs
+                   if any(abs((s + e) // 2 - c) <= COL_ALIGN for c in std_cols))
+        if hits < 2:
+            continue  # 伪行：段中心与标准列不对齐
+        rows_out.append(cy)
+        heights.append(h)
+        for s, e in segs:
+            col_positions.append((s + e) // 2)
+            widths.append(e - s + 1)
+    if not rows_out:
+        return None
+    sw_h = int(np.median(heights))
+
+    # 6. 列去重（多行相同列位置聚类合并）
+    all_cols = sorted(col_positions)
+    if len(all_cols) < 2:
+        return None
+    clusters, cur_c = [], [all_cols[0]]
+    for c in all_cols[1:]:
+        if c - cur_c[-1] <= 30:
+            cur_c.append(c)
+        else:
+            clusters.append(sum(cur_c) // len(cur_c))
+            cur_c = [c]
+    clusters.append(sum(cur_c) // len(cur_c))
+
+    sw_w = int(np.median(widths)) if widths else 100
+    return rows_out, clusters, sw_w, max(1, sw_h)
+
+
+def find_palette(
+    bgr_img: np.ndarray,
+    canvas: CanvasInfo | None = None,
+    expected_cols: int = 4,
+    known_rgb: list[tuple[int, int, int]] | None = None,
+    color_tol: int = 24,
+    spacing: float | None = None,
+    frame: tuple[int, int, int, int] | None = None,
+) -> PaletteInfo | None:
+    """在截图中定位调色板色块网格。
+
+    策略（轮廓法对低对比度色块不可靠 → 网格拟合）：
+    1. 在画布右侧区域找候选纯色方块（颜色须在已知调色板内）
+    2. 用间距众数（默认 126px）把候选中心拟合为等距网格（允许缺块）
+    3. 对网格交点逐格采样颜色
+
+    frame: 面板区域（屏幕坐标，find_palette_frame 的边框定位结果）。
+        传入后搜索限定在区域内并放宽色块尺寸下限——滚动裁剪的顶/底
+        半截色块也能进入候选（区域限定排除了 UI 噪声，尺寸可放宽）。
+    """
+    offset_x = 0
+    search = bgr_img
+    if canvas:
+        x0 = min(canvas.right + 20, bgr_img.shape[1] - 1)
+        offset_x = x0
+        search = bgr_img[:, x0:]
+
+    # 面板区域（屏幕坐标）→ 搜索区坐标
+    fx0 = fx1 = fy0 = fy1 = None
+    if frame:
+        fx0 = max(0, frame[0] - offset_x)
+        fx1 = min(search.shape[1], frame[2] - offset_x)
+        fy0 = max(0, frame[1])
+        fy1 = min(search.shape[0], frame[3])
+        if fx1 <= fx0 or fy1 <= fy0:
+            frame = None
+
+    if frame is None:
+        # ---- 轮廓法（无面板区域：初次定位 / 手动模式） ----
+        gray = cv2.cvtColor(search, cv2.COLOR_BGR2GRAY)
+        edges = cv2.Canny(gray, 60, 160)
+        contours, _ = cv2.findContours(edges, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+
+        centers, sizes = [], []
+        for cnt in contours:
+            x, y, w, h = cv2.boundingRect(cnt)
+            area = w * h
+            if not (5000 <= area <= 22000):
                 continue
-        centers.append((x + w // 2, y + h // 2))
-        sizes.append((w, h))
+            if not (85 <= w <= 140 and 85 <= h <= 140):
+                continue
+            if not (0.7 <= w / h <= 1.3):
+                continue
+            # 纯色校验：色块内部颜色应均匀
+            patch = search[y:y + h, x:x + w]
+            if float(patch.std()) > 28:
+                continue
+            # 颜色匹配：中心色必须在已知调色板 ±tol 内（排除滚动条/按钮等 UI）
+            if known_rgb:
+                center = _sample_color(search, x + w // 2, y + h // 2)
+                bgr = (center[2], center[1], center[0])
+                if not any(all(abs(bgr[k] - rgb[k]) <= color_tol for k in range(3)) for rgb in known_rgb):
+                    continue
+            centers.append((x + w // 2, y + h // 2))
+            sizes.append((w, h))
 
-    if len(centers) < 6:
-        return None
+        if len(centers) < 3:
+            return None  # 滚动后可见色块可能很少（滚到底只剩 1-2 行），3 个即够拟合网格
 
-    # 确定间距：候选相邻差众数（多个方向都适用）
-    if spacing is None:
-        xs = sorted(c[0] for c in centers)
-        ys = sorted(c[1] for c in centers)
-        diffs = np.diff(xs).tolist() + np.diff(ys).tolist()
-        diffs = [d for d in diffs if 80 <= d <= 150]
-        spacing = float(np.median(diffs)) if len(diffs) >= 2 else 126.0
+        # 确定间距：候选相邻差众数（多个方向都适用）
+        if spacing is None:
+            xs = sorted(c[0] for c in centers)
+            ys = sorted(c[1] for c in centers)
+            diffs = np.diff(xs).tolist() + np.diff(ys).tolist()
+            diffs = [d for d in diffs if 80 <= d <= 150]
+            spacing = float(np.median(diffs)) if len(diffs) >= 2 else 126.0
 
-    # 列拟合：期望 expected_cols 列（枚举锚点取命中最多者）
-    xs = [c[0] for c in centers]
-    best_cols = None
-    for anchor_x in [x for c in centers for x in (c[0], c[0] - spacing, c[0] + spacing)]:
-        cols = [anchor_x + k * spacing for k in range(expected_cols)]
-        hits = sum(1 for cx in cols if any(abs(cx - x) <= FIT_TOL for x in xs))
-        if best_cols is None or hits > best_cols[0]:
-            best_cols = (hits, cols)
-    hits_c, col_seq = best_cols
-    if hits_c < expected_cols - 1:  # 至少 3/4 列命中
-        return None
+        # 列拟合：期望 expected_cols 列（枚举锚点取命中最多者）
+        xs = [c[0] for c in centers]
+        best_cols = None
+        for anchor_x in [x for c in centers for x in (c[0], c[0] - spacing, c[0] + spacing)]:
+            cols = [anchor_x + k * spacing for k in range(expected_cols)]
+            hits = sum(1 for cx in cols if any(abs(cx - x) <= FIT_TOL for x in xs))
+            if best_cols is None or hits > best_cols[0]:
+                best_cols = (hits, cols)
+        hits_c, col_seq = best_cols
+        if hits_c < 2:  # 至少 2 列命中（滚动后可见列可能不全）
+            return None
 
-    # 行拟合：等距序列（行数不定）
-    ys = [c[1] for c in centers]
-    row_seq = _fit_series(ys, min_hits=3, gap_hint=spacing)
-    if row_seq is None:
-        return None
+        # 行拟合：等距序列（行数不定）；min_hits=1 支持滚到底只剩单行可见
+        ys = [c[1] for c in centers]
+        row_seq = _fit_series(ys, min_hits=1, gap_hint=spacing)
+        if row_seq is None:
+            return None
 
-    # 构建网格：相位已拟合验证，直接在期望位置采样颜色（低对比度色块无边缘，但位置准确）
+        sw_w = int(np.median([s[0] for s in sizes])) if sizes else 109
+        sw_h = int(np.median([s[1] for s in sizes])) if sizes else 109
+    else:
+        # ---- 面板区域内颜色扫描（滚动后顶/底半截色块：轮廓法会被边框合并吞掉） ----
+        # 扫描法无轮廓约束，匹配容差必须严（18）——面板灰 #3f3f3f / 背景灰可能与
+        # 深色系调色板色（如 #2a2446）相距 ~23，用轮廓法的 24 会把背景误判为色块。
+        scan = _scan_palette_cells(search, fx0, fy0, fx1, fy1, known_rgb, 18)
+        if scan is None:
+            return None
+        row_ys, col_xs, sw_w, sw_h = scan
+        if len(row_ys) == 0:
+            return None
+        # 每行独立水平扫描 → 该行实际色块段中心作网格交点 x。
+        # 半截/缺列行全局列位置可能偏出（实测行0段 x 不规则），用段中心才落得到色块上。
+        row_cx = []
+        for ry in row_ys:
+            segs = _scan_line(search, fx0, fx1, ry, known_rgb, 18)
+            row_cx.append([(s + e) // 2 for s, e in segs])
+        if all(len(cx) < 2 for cx in row_cx):
+            return None
+
+    # 构建网格：frame 分支用每行自己的色块段中心（半截行交点才落在色块上）；
+    # 无 frame 用拟合列序列。逐格采样颜色。
     grid, colors = [], []
-    for ry in row_seq:
-        row_cells, row_colors = [], []
-        for cx in col_seq:
-            px, py = int(cx), int(ry)
-            row_cells.append((px, py))
-            row_colors.append(_sample_color(search, px, py))
-        grid.append(row_cells)
-        colors.append(row_colors)
-
-    sw_w = int(np.median([s[0] for s in sizes])) if sizes else 109
-    sw_h = int(np.median([s[1] for s in sizes])) if sizes else 109
+    if frame is not None:
+        for ri, ry in enumerate(row_ys):
+            row_cells, row_colors = [], []
+            for cx in row_cx[ri]:
+                px, py = int(cx), int(ry)
+                row_cells.append((px, py))
+                # radius=3 均值抗半截行边缘过渡（radius=1 会采到色块边缘灰）
+                row_colors.append(_sample_color(search, px, py, radius=3))
+            grid.append(row_cells)
+            colors.append(row_colors)
+    else:
+        for ry in row_seq:
+            row_cells, row_colors = [], []
+            for cx in col_seq:
+                px, py = int(cx), int(ry)
+                row_cells.append((px, py))
+                row_colors.append(_sample_color(search, px, py))
+            grid.append(row_cells)
+            colors.append(row_colors)
 
     grid = [[(x + offset_x, y) for (x, y) in row] for row in grid]
     return PaletteInfo(grid=grid, colors=colors, swatch_w=sw_w, swatch_h=sw_h)

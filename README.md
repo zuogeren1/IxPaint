@@ -2,7 +2,7 @@
 
 > **Ix** = Interactive e**X**hibition (奇象巡展)  ·  **Paint** = 像素绘图
 
-将图片映射到 40 色游戏调色板，通过**屏幕叠加层指引**在游戏内画布上手动绘制，程序自动检测填格进度。
+将图片映射到 40 色游戏调色板，通过**屏幕叠加层指引**在游戏内画布上手动绘制，程序自动检测填格进度。支持 `--auto` **自动填色**（程序自动滚动调色板选色并点击填格）。
 
 ## 功能
 
@@ -26,16 +26,27 @@ pip install pillow opencv-python numpy scipy mss windows-capture
 ## 使用
 
 ```bash
-python cli.py 图片路径.png
+python cli.py 图片路径.png            # 手动引导绘制（默认）
+python cli.py 图片路径.png --auto     # 自动填色
 ```
 
 **注意**：图片须已缩放到 **24×24**（缩放请使用其他工具完成）。
+
+### 手动引导（默认）
 
 流程：
 1. 叠加层启动：红框（调色板当前色）+ 黄框（画布目标格子）
 2. 在游戏里点击调色板色块选色 → 点击黄色格子填充（任意顺序）
 3. 程序检测到全部格子填完 → 自动高亮下一颜色组
 4. 目标色不在调色板可见范围 → 叠加层提示"请滚动调色板"，滚动到位自动恢复
+
+### 自动填色（--auto）
+
+- **权限**：游戏通常以管理员运行——本程序也须**以管理员身份运行**，否则 Windows UIPI 会拦截 SendInput 注入（启动时有警告）。
+- 程序自动滚动调色板选色、逐格点击填充并检测进度，无需人工。
+- **游戏窗口需保持可见且未最小化**（最小化时无法点击，会提示恢复窗口）。
+- **按 F8 随时停止自动填色**（Ctrl+C 同样有效，叠加层自动关闭）。
+- 全部填完后自动进入校验（错误格高亮，按 Enter 结束）。
 
 `Ctrl+C` 随时中止（叠加层自动关闭）。
 
@@ -49,6 +60,9 @@ python cli.py 图片路径.png
 | `canvas.uid_areas` | UID 覆盖区域坐标（检测参考） |
 | `palette.colors` / `columns` | 调色板 40 色（顺序：上→下、左→右）/ 列数 |
 | `window_process` | 游戏进程名（默认 Arknights.exe） |
+| `input.click_interval` | 自动填色：两次点击间延迟（秒，默认 0.04） |
+| `input.drag_interval` | 自动填色：滑动填色每格拖动间隔（秒，默认 0.02） |
+| `input.scroll_step` / `scroll_count` | 自动填色：每档滚动步长 / 到顶到底固定滚动档数 |
 
 ## 识别原理
 
@@ -62,8 +76,8 @@ python cli.py 图片路径.png
 ```
 ArknightsPrint/
 ├── core/          # 纯逻辑：调色板、颜色映射、绘制计划
-├── vision/        # 屏幕：捕获（mss+WGC）、定位、叠加层
-├── cli.py         # 入口：python cli.py <图片路径>
+├── vision/        # 屏幕：捕获（mss+WGC）、定位、判定、输入注入、叠加层
+├── cli.py         # 入口：python cli.py <图片路径> [--auto]
 ├── config.py      # 配置读写
 ├── config.json    # 运行时配置
 └── img/           # 标定素材

@@ -57,3 +57,23 @@ def find_game_window_by_process(process_name: str) -> int | None:
     if not windows:
         return None
     return max(windows, key=_window_area)
+
+
+def bring_to_front(hwnd: int) -> bool:
+    """把窗口推到前台（自动填色需要：SendInput 注入在游戏非前台时无效，须先把游戏推前台）。
+
+    1. 还原最小化（SW_RESTORE）
+    2. 解除系统前台锁定（SPI_SETFOREGROUNDLOCKTIMEOUT=0）——否则后台进程
+       SetForegroundWindow 会被系统拒绝（前台锁定）
+    3. SetForegroundWindow + BringWindowToTop
+    """
+    if not hwnd:
+        return False
+    try:
+        user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+        user32.SystemParametersInfoW(0x2001, 0, None, 0)  # SPI_SETFOREGROUNDLOCKTIMEOUT
+        user32.SetForegroundWindow(hwnd)
+        user32.BringWindowToTop(hwnd)
+        return True
+    except Exception:
+        return False

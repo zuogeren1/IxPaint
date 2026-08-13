@@ -2,6 +2,7 @@
 
 用法:
   python cli.py <图片路径>        # 引导式绘制（主命令，图片须已缩放为 24×24）
+  python cli.py <图片路径> --auto              # 自动填色（SendInput 自动点击，游戏须可见）
   python cli.py <图片路径> --debug            # 调试模式：持续输出标注截图+采样数据
   python cli.py <图片路径> --debug --debug-every 0.5   # 截图间隔 0.5s
 """
@@ -17,6 +18,7 @@ from core.convert import GRID_SIZE, load_and_map
 from core.palette import Palette
 from core.plan import generate_plan
 from vision.driver import Driver
+from vision.input import Mouse, is_admin
 from vision.overlay import Overlay
 
 
@@ -70,6 +72,10 @@ class _OverlaySink:
 
     def pal_pos(self, rect):
         self.ov.set_palette_highlight(rect)
+        self.ov.update()
+
+    def pal_frame(self, rect):
+        self.ov.set_palette_frame(rect)
         self.ov.update()
 
     def cells_state(self, states):
@@ -128,6 +134,8 @@ def main():
     parser.add_argument("img_path", nargs="?", help="≤24×24 图片路径（与 -t 二选一）")
     parser.add_argument("-t", "--text", default=None,
                         help="直接输入文字，渲染为像素图（需 fusion-pixel-font 字体）")
+    parser.add_argument("--auto", action="store_true",
+                        help="自动填色：程序自动滚动调色板选色并点击填格（需管理员权限，游戏窗口保持可见）")
     parser.add_argument("--debug", action="store_true",
                         help="调试模式：持续输出带标注的调试截图与每格采样数据")
     parser.add_argument("--debug-every", type=float, default=1.0,
@@ -189,13 +197,9 @@ def main():
         mon = sct.monitors[1]
         sw, sh = mon["width"], mon["height"]
 
-    palette_rect = None
-    if pal:
-        pl = pal.grid[0][0][0] - pal.swatch_w // 2
-        pt = pal.grid[0][0][1] - pal.swatch_h // 2
-        pr = pal.grid[0][-1][0] + pal.swatch_w // 2
-        pb = pal.grid[-1][0][1] + pal.swatch_h // 2
-        palette_rect = (pl, pt, pr, pb)
+    # 调色盘面板边框（绿框，与 debug_palette.py / AutoFiller 一致；
+    # driver._locate_palette 已缓存 find_palette_frame 结果，转屏幕坐标）
+    palette_rect = driver.palette_frame_screen()
 
     ov = Overlay(sw, sh, (canvas.left, canvas.top, canvas.right, canvas.bottom),
                  palette_rect, base_image_path=None, alpha=1.0)
@@ -213,49 +217,98 @@ def main():
         return []
 
     try:
-        for step in plan.steps:
-            if step.kind == "select_color":
-                # 高亮当前颜色组（红框=调色板当前色，黄框=画布目标格子），不等待
-                idx = step.color_index
+        if args.auto:
+            # ---- 自动填色：程序自动滚动选色 + 点击填格 ----
+            from vision.autofill import AutoFiller
+
+            mouse = Mouse(click_interval=cfg.get("input", {}).get("click_interval", 0.04))
+            if not is_admin():
+                print("警告: 当前不是管理员权限。若游戏以管理员运行，SendInput 注入会被系统拦截。")
+            print("自动填色开始（请保持游戏窗口可见；Ctrl+C 随时中止）...\n")
+
+            def auto_color(idx: int):
                 rgb = palette.colors[idx]
-                cells = cell_list_for(idx)
-                ov.set_state(idx, cells)
-                ov.update()
                 row, col = idx // 4, idx % 4
-                print(f"[颜色组] #{rgb[0]:02x}{rgb[1]:02x}{rgb[2]:02x} — 请选择该色（红框色块，调色板第{row + 1}行第{col + 1}列）并填充黄色格子")
-            elif step.kind == "fill_cells":
-                rgb = palette.colors[step.color_index]
-                total = len(step.cells)
-                sink.hexc = f"#{rgb[0]:02x}{rgb[1]:02x}{rgb[2]:02x}"
-                # 整组扫描：检测高亮格子是否都变为目标色（用户自由操作，程序只监控）
-                # 同时监控调色板可见性：目标颜色不在可见范围时在叠加层提示滚动
-                if driver.wait_for_group_filled(
-                    canvas, step.cells, rgb, timeout=600,
-                    progress_cb=sink.progress,
-                    color_index=step.color_index,
-                    scroll_notice_cb=sink.scroll_notice,
-                    palette_pos_cb=sink.pal_pos,
-                    state_cb=sink.cells_state,
-                    grid_targets=_build_grid_targets(indices),
-                ):
-                    ov.set_progress(None)
+                print(f"[颜色组] #{rgb[0]:02x}{rgb[1]:02x}{rgb[2]:02x} — 自动选择调色板第{row + 1}行第{col + 1}列")
+
+            filler = AutoFiller(driver, mouse, canvas, plan, cfg,
+                                progress_cb=sink.progress,
+                                color_cb=auto_color,
+                                palette_frame_cb=sink.pal_frame,
+                                screen=(sw, sh))
+            filler.run()  # 不逐格验证；全部画完由下方 verify_and_wait 统一校验
+        else:
+            for step in plan.steps:
+                if step.kind == "select_color":
+                    # 高亮当前颜色组（红框=调色板当前色，黄框=画布目标格子），不等待
+                    idx = step.color_index
+                    rgb = palette.colors[idx]
+                    cells = cell_list_for(idx)
+                    ov.set_state(idx, cells)
                     ov.update()
-                    print(f"  [OK] 全部 {total} 格完成，切换下一颜色")
-                else:
-                    print(f"  [!!] 600 秒未完成，继续下一颜色组")
-    except KeyboardInterrupt:
-        print("\n已中止 (Ctrl+C)")
+                    row, col = idx // 4, idx % 4
+                    print(f"[颜色组] #{rgb[0]:02x}{rgb[1]:02x}{rgb[2]:02x} — 请选择该色（红框色块，调色板第{row + 1}行第{col + 1}列）并填充黄色格子")
+                elif step.kind == "fill_cells":
+                    rgb = palette.colors[step.color_index]
+                    total = len(step.cells)
+                    sink.hexc = f"#{rgb[0]:02x}{rgb[1]:02x}{rgb[2]:02x}"
+                    # 整组扫描：检测高亮格子是否都变为目标色（用户自由操作，程序只监控）
+                    # 同时监控调色板可见性：目标颜色不在可见范围时在叠加层提示滚动
+                    if driver.wait_for_group_filled(
+                        canvas, step.cells, rgb, timeout=600,
+                        progress_cb=sink.progress,
+                        color_index=step.color_index,
+                        scroll_notice_cb=sink.scroll_notice,
+                        palette_pos_cb=sink.pal_pos,
+                        state_cb=sink.cells_state,
+                        grid_targets=_build_grid_targets(indices),
+                    ):
+                        ov.set_progress(None)
+                        ov.update()
+                        print(f"  [OK] 全部 {total} 格完成，切换下一颜色")
+                    else:
+                        print(f"  [!!] 600 秒未完成，继续下一颜色组")
+    except KeyboardInterrupt as e:
+        from vision.autofill import StopRequested
+
+        if isinstance(e, StopRequested):
+            print("\n已按 F8 停止")
+        else:
+            print("\n已中止 (Ctrl+C)")
         ov.close()
         ov.update()
         if debug:
             debug.finish()
         sys.exit(130)
 
-    # 全部完成后校验（持续轮询，调色板高亮实时跟踪）
+    # 全部完成后校验：发现错误自动修复（重填），最多 3 轮；仍错则保持高亮等手动/Enter
     print()
-    driver.verify_and_wait(canvas, _build_grid_targets(indices),
-                           palette_pos_cb=sink.verify_pal_pos,
-                           state_cb=sink.verify_state)
+    if args.auto:
+        repair_filler = filler
+    else:
+        from vision.autofill import AutoFiller
+
+        mouse = Mouse(click_interval=cfg.get("input", {}).get("click_interval", 0.04))
+        repair_filler = AutoFiller(driver, mouse, canvas, plan, cfg,
+                                   progress_cb=sink.progress, screen=(sw, sh))
+    max_repair = 3
+    grid_targets = _build_grid_targets(indices)
+    for attempt in range(max_repair + 1):
+        errors = driver.verify_pass(canvas, grid_targets,
+                                    palette_pos_cb=sink.verify_pal_pos,
+                                    state_cb=sink.verify_state)
+        if errors is None:
+            break  # 用户按 Enter 中止
+        if not errors:
+            break  # 校验通过
+        if attempt >= max_repair:
+            print(f"  [!!] 自动修复 {max_repair} 轮仍未通过，请按高亮手动修复（按 Enter 结束）")
+            driver.verify_and_wait(canvas, grid_targets,
+                                   palette_pos_cb=sink.verify_pal_pos,
+                                   state_cb=sink.verify_state)
+            break
+        print(f"  自动修复第 {attempt + 1} 轮 ...")
+        repair_filler.repair(errors)
     # 清除所有高亮标签，只保留画布边框(frame)和目标色(targets)
     for tag in ("hl", "cs", "pal_hl", "verify", "notice", "progress"):
         ov._del_tag(tag)
