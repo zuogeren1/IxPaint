@@ -342,4 +342,99 @@ class Driver:
                 time.sleep(0.05)
         return not remaining
 
+    def verify_and_wait(
+        self,
+        canvas: CanvasInfo,
+        grid_targets: dict,
+        default_rgb: tuple[int, int, int] = (255, 255, 255),
+        palette_pos_cb=None,
+        state_cb=None,
+    ) -> None:
+        """全部绘制完成后持续轮询校验，高亮错误格+调色板，直到 Enter。
+
+        每 0.5s 刷新一次，调色板位置实时跟踪。state_cb 接收错误格字典。
+        """
+        print("  校验中（按 Enter 结束）...")
+        edge = {0, 23}
+
+        import threading
+        done = threading.Event()
+
+        def wait_key():
+            try:
+                input()
+            except Exception:
+                pass
+            done.set()
+
+        t = threading.Thread(target=wait_key, daemon=True)
+        t.start()
+
+        while not done.is_set():
+            shot, (offx, offy) = self._grab_with_canvas()
+            cur = find_canvas(shot)
+            if cur is None:
+                cur = canvas
+            nav_rect = self._nav_rect or find_navigator(shot)
+
+            errors: dict[int, list[tuple[int, int]]] = {}
+            for (r, c), tgt_idx in grid_targets.items():
+                tgt_rgb = self.palette.colors[tgt_idx]
+                if r in edge or c in edge or nav_rect is None:
+                    pts = _sample_cell_points(shot, cur, offx, offy, r, c)
+                    t_tol = int(self.palette.safe_tol(tgt_rgb, tgt_idx))
+                    if t_tol >= 12 and not any(
+                        _color_close(p, tgt_rgb, tol=t_tol) for p in pts
+                    ):
+                        if tgt_rgb != default_rgb or not any(
+                            _color_close(p, default_rgb, tol=18) for p in pts
+                        ):
+                            errors.setdefault(tgt_idx, []).append((r, c))
+                else:
+                    nav_rgb = sample_cell_from_nav(shot, nav_rect, r, c)
+                    if _color_close(nav_rgb, (255, 255, 255), tol=22):
+                        if tgt_rgb != default_rgb:
+                            errors.setdefault(tgt_idx, []).append((r, c))
+                        continue
+                    pts = _sample_cell_points(shot, cur, offx, offy, r, c)
+                    t_tol = int(self.palette.safe_tol(tgt_rgb, tgt_idx))
+                    if t_tol >= 12 and not any(
+                        _color_close(p, tgt_rgb, tol=t_tol) for p in pts
+                    ):
+                        errors.setdefault(tgt_idx, []).append((r, c))
+
+            if state_cb:
+                state_cb(errors)
+
+            # 调色板红框实时跟踪（取第一个错误色）
+            if palette_pos_cb and errors:
+                first_idx = next(iter(errors))
+                tgt_rgb = self.palette.colors[first_idx]
+                pal = self._locate_palette(shot)
+                if pal is not None:
+                    found = None
+                    for r, row in enumerate(pal.grid):
+                        for c, (px, py) in enumerate(row):
+                            bgr = pal.colors[r][c]
+                            if bgr is not None and _color_close(
+                                (bgr[2], bgr[1], bgr[0]), tgt_rgb, tol=18
+                            ):
+                                found = (px, py, pal.swatch_w, pal.swatch_h)
+                                break
+                        if found:
+                            break
+                    if found:
+                        px, py, sw, sh = found
+                        palette_pos_cb((px + offx - sw // 2, py + offy - sh // 2,
+                                        px + offx + sw // 2, py + offy + sh // 2))
+                    else:
+                        palette_pos_cb(None)
+
+            time.sleep(0.5)
+
+        if state_cb:
+            state_cb({})  # 清除高亮
+        if palette_pos_cb:
+            palette_pos_cb(None)
+
     # ---------------- 填格 ----------------

@@ -65,8 +65,10 @@ def _skip_default_cells(plan, palette, cfg):
 
 def main():
     parser = argparse.ArgumentParser(
-        description="奇象巡展绘画助手 — 引导式绘制（图片须已缩放为 24×24）")
-    parser.add_argument("img_path", help="24×24 图片路径")
+        description="IxPaint · 奇象巡展绘画助手 — 引导式绘制")
+    parser.add_argument("img_path", nargs="?", help="≤24×24 图片路径（与 -t 二选一）")
+    parser.add_argument("-t", "--text", default=None,
+                        help="直接输入文字，渲染为像素图（需 fusion-pixel-font 字体）")
     parser.add_argument("--debug", action="store_true",
                         help="调试模式：持续输出带标注的调试截图与每格采样数据")
     parser.add_argument("--debug-every", type=float, default=1.0,
@@ -74,14 +76,30 @@ def main():
     parser.add_argument("--debug-out", default=None,
                         help="调试输出目录，默认 output/debug/<时间戳>")
     args = parser.parse_args()
-    img_path = args.img_path
+
+    if not args.img_path and not args.text:
+        parser.error("请提供图片路径或 -t 文字")
+    if args.img_path and args.text:
+        parser.error("图片路径和 -t 不能同时使用")
 
     cfg = load_config()
-    try:
-        indices, plan, palette = _load_plan(img_path, cfg)
-    except ValueError as e:
-        print(f"错误: {e}")
-        sys.exit(1)
+    palette = Palette.from_hex_list(cfg["palette"]["colors"])
+
+    if args.text:
+        from core.text import text_to_image
+
+        print(f"文字转图: \"{args.text}\"")
+        indices = text_to_image(args.text, palette)
+        from core.plan import generate_plan
+
+        exclude = _uid_exclude_cells(cfg) if cfg.get("canvas", {}).get("skip_uid_areas", False) else set()
+        plan = generate_plan(indices, columns=cfg["palette"]["columns"], exclude=exclude)
+    else:
+        try:
+            indices, plan, palette = _load_plan(args.img_path, cfg)
+        except ValueError as e:
+            print(f"错误: {e}")
+            sys.exit(1)
     plan, skipped = _skip_default_cells(plan, palette, cfg)
 
     debug = None
@@ -200,6 +218,44 @@ def main():
         if debug:
             debug.finish()
         sys.exit(130)
+
+    # 全部完成后校验（持续轮询，调色板高亮实时跟踪）
+    grid_targets = {}
+    for r in range(indices.shape[0]):
+        for c in range(indices.shape[1]):
+            grid_targets[(r, c)] = int(indices[r, c])
+    print()
+
+    last_err_count = [-1]  # mutable for closure
+
+    def verify_state(errors: dict):
+        if not errors:
+            if last_err_count[0] != 0:
+                print("  校验通过! 全部颜色正确")
+                last_err_count[0] = 0
+            ov.set_verify_errors({})
+        else:
+            total = sum(len(v) for v in errors.values())
+            if total != last_err_count[0]:
+                print(f"  [!] 发现 {total} 格颜色异常:")
+                for idx, cells in errors.items():
+                    hx = f"#{palette.colors[idx][0]:02x}{palette.colors[idx][1]:02x}{palette.colors[idx][2]:02x}"
+                    print(f"      {hx}: {len(cells)} 格 {cells[:6]}{'...' if len(cells)>6 else ''}")
+                last_err_count[0] = total
+            ov.set_verify_errors(errors)
+        ov.update()
+
+    def verify_pal_pos(rect):
+        ov.set_palette_highlight(rect)
+        ov.update()
+
+    driver.verify_and_wait(canvas, grid_targets,
+                           palette_pos_cb=verify_pal_pos,
+                           state_cb=verify_state)
+    # 清除所有高亮标签，只保留画布边框(frame)和目标色(targets)
+    for tag in ("hl", "cs", "pal_hl", "verify", "notice", "progress"):
+        ov._del_tag(tag)
+    ov.update()
 
     ov.close()
     ov.update()

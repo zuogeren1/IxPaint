@@ -108,6 +108,10 @@ class Overlay:
 
     # ---------------- 状态更新（任意线程入队） ----------------
 
+    def _del_tag(self, tag: str):
+        """删除指定标签的所有元素（供外部清理用）。"""
+        self.cv.delete(tag)
+
     def hide(self):
         """截图前隐藏（alpha=0，画面消失且不闪烁）。"""
         if not self._closed:
@@ -140,6 +144,10 @@ class Overlay:
         """在画布顶部显示提示文字（None 清除）。"""
         _STATE_QUEUE.put(("notice", text))
 
+    def set_verify_errors(self, errors: dict):
+        """高亮校验错误：errors = {color_index: [(r,c),...]}。空 dict 清除。"""
+        _STATE_QUEUE.put(("verify_errors", errors))
+
     def set_progress(self, text: str | None):
         """在画布底部显示进度文字（None 清除）。"""
         _STATE_QUEUE.put(("progress", text))
@@ -168,6 +176,8 @@ class Overlay:
                     self._draw_cells_state(item[1])
                 elif item[0] == "pal_hl":
                     self._draw_palette_highlight(item[1])
+                elif item[0] == "verify_errors":
+                    self._draw_verify_errors(item[1])
                 elif item[0] == "notice":
                     self._draw_notice(item[1])
                 elif item[0] == "progress":
@@ -250,6 +260,25 @@ class Overlay:
                 text=text, fill="#ff4444",
                 font=("Microsoft YaHei", 18, "bold"), tags="notice",
             )
+
+    def _draw_verify_errors(self, errors: dict):
+        """校验错误高亮：错误格红框+叉号。"""
+        self.cv.delete("verify")
+        if not errors:
+            return
+        left, top, _, _ = self.canvas_rect
+        for cells in errors.values():
+            for (r, c) in cells:
+                x0 = left + c * self._cell_px
+                y0 = top + r * self._cell_px
+                x1 = x0 + self._cell_px
+                y1 = y0 + self._cell_px
+                self.cv.create_rectangle(x0, y0, x1, y1,
+                    outline="#ff0000", width=3, tags="verify")
+                self.cv.create_line(x0+2, y0+2, x1-2, y1-2,
+                    fill="#ff0000", width=2, tags="verify")
+                self.cv.create_line(x1-2, y0+2, x0+2, y1-2,
+                    fill="#ff0000", width=2, tags="verify")
 
     def _draw_progress(self, text: str | None):
         """画布底部进度文字。"""

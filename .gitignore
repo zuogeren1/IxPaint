@@ -6,6 +6,13 @@ config.json
 img/
 output/
 
+# Font files (download separately)
+font_*.ttf
+*.zip
+
+# Third-party binaries
+Arknights-*.exe
+
 # Python
 __pycache__/
 *.pyc

@@ -83,8 +83,9 @@ body { font-family: system-ui, sans-serif; background: #1a1a2e; color: #eee; min
     <input type="number" id="colorLimit" value="40" min="4" max="64" onchange="this.value=Math.max(4,Math.min(64,parseInt(this.value)||40));rePixelate()">
     <label>抖动</label>
     <select id="ditherMode" onchange="rePixelate()">
+      <option value="none">无(直接映射)</option>
+      <option value="bayer">Bayer 有序(推荐)</option>
       <option value="fs">Floyd-Steinberg</option>
-      <option value="none">无</option>
       <option value="atkinson">Atkinson</option>
     </select>
     <button class="primary" onclick="doExport()">导出 PNG</button>
@@ -526,18 +527,38 @@ function rePixelate() {
   const dither = document.getElementById('ditherMode').value;
   const quantColors = PALETTE_RGB.slice(0, Math.min(PALETTE_RGB.length, colorLimit));
 
+  // Bayer 4x4 矩阵 (归一化 0..15)
+  const BAYER = [[0,8,2,10],[12,4,14,6],[3,11,1,9],[15,7,13,5]];
+
   function nearest(rgb) {
+    // 感知加权色差: 人眼对绿色最敏感(2x),蓝色最不敏感(0.5x)
     let best = 0, bestD = Infinity;
     for (let i = 0; i < quantColors.length; i++) {
       const q = quantColors[i];
-      const d = (rgb[0]-q[0])**2 + (rgb[1]-q[1])**2 + (rgb[2]-q[2])**2;
+      const dr = (rgb[0]-q[0]) * 1.0;
+      const dg = (rgb[1]-q[1]) * 2.0;
+      const db = (rgb[2]-q[2]) * 0.5;
+      const d = dr*dr + dg*dg + db*db;
       if (d < bestD) { bestD = d; best = i; }
     }
     return best;
   }
 
   const result = src.map(r => r.map(c => c.slice()));
-  if (dither === 'fs' || dither === 'atkinson') {
+
+  if (dither === 'bayer') {
+    // 有序抖动: 每格加 Bayer 阈值偏移,产生规则纹理而非随机噪点
+    for (let y = 0; y < gridSize; y++) {
+      for (let x = 0; x < gridSize; x++) {
+        const threshold = BAYER[y % 4][x % 4] / 16 - 0.5;
+        const spread = 32; // 抖动强度
+        for (let k = 0; k < 3; k++) {
+          result[y][x][k] = Math.max(0, Math.min(255, result[y][x][k] + threshold * spread));
+        }
+        result[y][x] = quantColors[nearest(result[y][x])];
+      }
+    }
+  } else if (dither === 'fs' || dither === 'atkinson') {
     const dists = dither === 'fs'
       ? [[1,0,7/16],[0,1,5/16],[1,1,1/16],[-1,1,3/16]]
       : [[1,0,1/8],[2,0,1/8],[0,1,1/8],[1,1,1/8],[0,2,1/8],[-1,1,1/8],[-2,1,1/8],[-1,2,1/8]];
