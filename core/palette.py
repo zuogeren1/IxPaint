@@ -53,17 +53,6 @@ class Palette:
         d = self.nearest_neighbor_dist(rgb, i)
         return min(cap, d * 0.6)
 
-    def grid_map(self, grid: np.ndarray) -> np.ndarray:
-        """把 (H,W,3) 的 RGB 图像逐像素映射为调色板颜色。
-
-        用 KD-Tree 的 batch query 一次查完，返回同形状的映射结果。
-        """
-        h, w, _ = grid.shape
-        flat = grid.reshape(-1, 3).astype(np.float64)
-        _, idx = self._tree.query(flat, k=1)
-        mapped = np.array([self.colors[i] for i in idx], dtype=np.uint8)
-        return mapped.reshape(h, w, 3)
-
     def grid_indices(self, grid: np.ndarray) -> np.ndarray:
         """返回 (H,W) 的颜色索引矩阵。"""
         h, w, _ = grid.shape

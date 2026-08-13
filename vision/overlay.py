@@ -112,18 +112,6 @@ class Overlay:
         """删除指定标签的所有元素（供外部清理用）。"""
         self.cv.delete(tag)
 
-    def hide(self):
-        """截图前隐藏（alpha=0，画面消失且不闪烁）。"""
-        if not self._closed:
-            self.root.attributes("-alpha", 0.0)
-            self.root.update()
-
-    def show(self):
-        """截图后恢复显示。"""
-        if not self._closed:
-            self.root.attributes("-alpha", self.alpha)
-            self.root.update()
-
     def set_state(self, color_index: int, cells: list[tuple[int, int]]):
         """更新当前颜色高亮。cells = 画布上需要填该颜色的格子 (r, c)。"""
         _STATE_QUEUE.put(("state", color_index, cells))

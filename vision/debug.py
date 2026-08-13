@@ -12,38 +12,31 @@ import os
 import time
 
 import cv2
-import numpy as np
 
-from vision.locate import _sample_color, sample_cell_from_nav
-
-# 与 vision/driver.py 判定参数保持一致的复刻（_color_close tol=18），仅供对照
-_TOL = 18
-
-
-def _color_close(a: tuple, b: tuple, tol: int = _TOL) -> bool:
-    return sum((x - y) ** 2 for x, y in zip(a, b)) <= tol * tol
+from vision.judgment import color_close, sample_cell_best
+from vision.locate import sample_cell_from_nav
 
 
 def _kind(rgb, tgt, default) -> str:
     """复刻 driver 的绿/黄/红判定（单点，同参数，仅供对照）。"""
     if rgb is None:
         return "yellow"
-    if _color_close(rgb, tgt):
+    if color_close(rgb, tgt):
         return "green"
-    if _color_close(rgb, default):
+    if color_close(rgb, default):
         return "yellow"
     return "red"
 
 
-def _kind_pts(pts, tgt, default, tol=_TOL) -> str:
+def _kind_pts(pts, tgt, default, tol=18) -> str:
     """5 点任一票制判定（与 driver.canvas_kind 同步）：任一点接近目标色→green，
     任一点接近默认色→yellow，否则 red。浅色未画格子的暗像素（网格线/阴影）
     不再把格子误判为错误色。tol 为动态容差（画布涂色偏差 ~19）。"""
     if not pts:
         return "yellow"
-    if any(_color_close(p, tgt, tol=tol) for p in pts):
+    if any(color_close(p, tgt, tol=tol) for p in pts):
         return "green"
-    if any(_color_close(p, default) for p in pts):
+    if any(color_close(p, default) for p in pts):
         return "yellow"
     return "red"
 
@@ -59,53 +52,18 @@ class DebugRecorder:
     """
 
     def __init__(self, out_dir: str, every_sec: float = 1.0, max_frames: int = 3000,
-                 colors: list | None = None):
+                 palette=None):
         os.makedirs(out_dir, exist_ok=True)
         self.out_dir = out_dir
         self.every_sec = every_sec
         self.max_frames = max_frames
-        self.colors = colors or []          # 调色板颜色（grid_targets 的索引 → RGB）
-        # 动态判定容差表（与 driver.palette.safe_tol 一致：min(24, 最近邻居*0.6)）
-        self._tols = {}
-        for i, c in enumerate(self.colors):
-            d = min((sum((x - y) ** 2 for x, y in zip(c, o)) ** 0.5
-                     for j, o in enumerate(self.colors) if j != i),
-                    default=float("inf"))
-            self._tols[i] = min(24.0, d * 0.6)
+        self.palette = palette  # 调色板对象（grid_targets 索引 → RGB、safe_tol 动态容差）
         self._last_time = 0.0
         self._last_snapshot = None
         self._n = 0
         print(f"[debug] 调试输出: {out_dir} (每 {every_sec}s 或判定变化时保存一帧)")
 
-    # ---------------- 采样（与 driver._sample_cell_best 同公式，额外返回最佳采样点坐标） ----------------
-
-    def _sample_canvas_cell(self, shot, canvas, offx, offy, r, c, tgt):
-        """复刻 driver._sample_cell_points 的 5 点采样。
-
-        返回 (5 点 RGB 列表, 最佳采样点坐标)。判定用列表（任一票制，与
-        driver.canvas_kind 同步），标注用最佳点位置与最近目标色的点。
-        """
-        x0 = canvas.left + (canvas.right - canvas.left) * c / canvas.cols - offx
-        y0 = canvas.top + (canvas.bottom - canvas.top) * r / canvas.rows - offy
-        x1 = canvas.left + (canvas.right - canvas.left) * (c + 1) / canvas.cols - offx
-        y1 = canvas.top + (canvas.bottom - canvas.top) * (r + 1) / canvas.rows - offy
-        points = [
-            (int((x0 + x1) / 2), int((y0 + y1) / 2)),
-            (int(x0 * 0.75 + x1 * 0.25), int(y0 * 0.75 + y1 * 0.25)),
-            (int(x0 * 0.25 + x1 * 0.75), int(y0 * 0.75 + y1 * 0.25)),
-            (int(x0 * 0.75 + x1 * 0.25), int(y0 * 0.25 + y1 * 0.75)),
-            (int(x0 * 0.25 + x1 * 0.75), int(y0 * 0.25 + y1 * 0.75)),
-        ]
-        pts = []
-        best_d, best, best_pt = float("inf"), None, None
-        for px, py in points:
-            bgr = _sample_color(shot, px, py, radius=2)
-            rgb = (int(bgr[2]), int(bgr[1]), int(bgr[0]))
-            pts.append(rgb)
-            d = sum((a - b) ** 2 for a, b in zip(rgb, tgt))
-            if d < best_d:
-                best_d, best, best_pt = d, rgb, (px, py)
-        return pts, best_pt
+    # ---------------- 采样 ----------------
 
     def _nav_point(self, nav_rect, r, c, size: int = 24) -> tuple[int, int]:
         """导航器采样点坐标（与 sample_cell_from_nav 同公式，标注用）。"""
@@ -169,19 +127,19 @@ class DebugRecorder:
 
         cells = {}
         for (r, c), tgt_idx in grid_targets.items():
-            tgt = self.colors[tgt_idx] if self.colors else target_rgb
+            tgt = self.palette.colors[tgt_idx] if self.palette else target_rgb
             nav_rgb = canvas_rgb = None
             nav_pt = canvas_pt = None
             if nav_rect is not None:
                 nav_rgb = sample_cell_from_nav(shot, nav_rect, r, c)
                 nav_pt = self._nav_point(nav_rect, r, c)
             if canvas is not None:
-                canvas_pts, canvas_pt = self._sample_canvas_cell(shot, canvas, offx, offy, r, c, tgt)
+                canvas_pts, canvas_pt = sample_cell_best(shot, canvas, offx, offy, r, c, tgt)
                 canvas_rgb = min(canvas_pts, key=lambda p: sum((a - b) ** 2 for a, b in zip(p, tgt))) \
                     if canvas_pts else None
             nk = _kind(nav_rgb, tgt, default_rgb)
-            ck = _kind_pts(canvas_pts if canvas_pts else [], tgt, default_rgb,
-                           self._tols.get(tgt_idx, _TOL))
+            tol = int(self.palette.safe_tol(tgt, tgt_idx)) if self.palette else 18
+            ck = _kind_pts(canvas_pts if canvas_pts else [], tgt, default_rgb, tol)
             dk = driver_kind.get((r, c), "yellow")
             cells[f"{r},{c}"] = {
                 "nav_rgb": list(nav_rgb) if nav_rgb else None,

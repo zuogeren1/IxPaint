@@ -7,41 +7,9 @@ import numpy as np
 from core.palette import Palette
 from vision.capture import ScreenCapture
 from vision.locate import CanvasInfo, PaletteInfo, find_canvas, find_navigator, find_palette
-from vision.locate import sample_cell_from_nav, _sample_color
+from vision.locate import sample_cell_from_nav
+from vision.judgment import color_close, find_swatch_rect, sample_cell_points
 from vision.win32 import find_game_window_by_process, set_dpi_aware
-
-def _color_close(a: tuple[int, int, int], b: tuple[int, int, int], tol: int = 24) -> bool:
-    """颜色近似判断（欧氏距离 ≤ tol）。"""
-    return sum((x - y) ** 2 for x, y in zip(a, b)) <= tol * tol
-
-
-
-def _sample_cell_points(
-    shot: np.ndarray,
-    cur: CanvasInfo,
-    offx: int,
-    offy: int,
-    r: int,
-    c: int,
-) -> list[tuple[int, int, int]]:
-    """采样格子颜色：中心 + 四角 5 点，返回全部 RGB 列表。"""
-    x0 = cur.left + (cur.right - cur.left) * c / cur.cols - offx
-    y0 = cur.top + (cur.bottom - cur.top) * r / cur.rows - offy
-    x1 = cur.left + (cur.right - cur.left) * (c + 1) / cur.cols - offx
-    y1 = cur.top + (cur.bottom - cur.top) * (r + 1) / cur.rows - offy
-    points = [
-        (int((x0 + x1) / 2), int((y0 + y1) / 2)),
-        (int(x0 * 0.75 + x1 * 0.25), int(y0 * 0.75 + y1 * 0.25)),
-        (int(x0 * 0.25 + x1 * 0.75), int(y0 * 0.75 + y1 * 0.25)),
-        (int(x0 * 0.75 + x1 * 0.25), int(y0 * 0.25 + y1 * 0.75)),
-        (int(x0 * 0.25 + x1 * 0.75), int(y0 * 0.25 + y1 * 0.75)),
-    ]
-    out = []
-    for px, py in points:
-        bgr = _sample_color(shot, px, py, radius=2)
-        out.append((int(bgr[2]), int(bgr[1]), int(bgr[0])))
-    return out
-
 
 
 class Driver:
@@ -152,51 +120,6 @@ class Driver:
             return find_palette(shot, self._canvas, known_rgb=self._known_rgb)
         return find_palette(shot, None, known_rgb=self._known_rgb)
 
-
-    def _visible_row_range(self, palette_info: PaletteInfo | None) -> tuple[int, int] | None:
-        """采样当前可见色块颜色，与已知调色板比对，返回 (起始行, 结束行) 索引。
-
-        逐行扫描：跳过缺块行（None）与噪声行（命中 < 2 块），
-        找第一个「≥2 块颜色与调色板连续行匹配」的行作为可见起始行。
-        """
-        if palette_info is None or not palette_info.colors:
-            return None
-        for r, row_colors in enumerate(palette_info.colors):
-            # 收集该行非 None 的 (列, BGR)
-            hits = [(c, bgr) for c, bgr in enumerate(row_colors) if bgr is not None]
-            if len(hits) < 2:
-                continue
-            # 用第一个命中色在调色板里定位候选行
-            c0, bgr0 = hits[0]
-            rgb0 = (int(bgr0[2]), int(bgr0[1]), int(bgr0[0]))
-            for i, pal_color in enumerate(self.palette.colors):
-                if not _color_close(pal_color, rgb0, tol=20):
-                    continue
-                row = i // self.columns
-                if row * self.columns + c0 != i:
-                    continue  # 列位置必须一致
-                # 验证该行其余命中列
-                if all(
-                    _color_close(
-                        self.palette.colors[row * self.columns + c],
-                        (int(bgr[2]), int(bgr[1]), int(bgr[0])),
-                        tol=20,
-                    )
-                    for (c, bgr) in hits
-                ):
-                    return row, row + palette_info.rows - 1
-        return None
-
-    def _refresh_palette(self) -> PaletteInfo | None:
-        """截取游戏窗口定位调色板（坐标转屏幕），并刷新滚动悬停位置。"""
-        shot, (offx, offy) = self._grab_with_canvas()
-        # 画布位置也顺带刷新（游戏窗口可能移动）
-        canvas = self._locate_canvas(shot, offx, offy)
-        if canvas is not None:
-            self._canvas = canvas
-        pal = self._offset_palette(self._locate_palette(shot), offx, offy)
-        return pal
-
     def wait_for_group_filled(
         self,
         canvas: CanvasInfo,
@@ -261,14 +184,14 @@ class Driver:
             edge = {0, 23}
 
             def canvas_white(r, c) -> bool:
-                pts = _sample_cell_points(shot, cur, offx, offy, r, c)
-                return any(_color_close(p, default_rgb, tol=18) for p in pts)
+                pts = sample_cell_points(shot, cur, offx, offy, r, c)
+                return any(color_close(p, default_rgb, tol=18) for p in pts)
 
             greens, still = [], []
             for (r, c) in cur_cells:
                 if nav_rect is not None and r not in edge and c not in edge:
                     nav_rgb = sample_cell_from_nav(shot, nav_rect, r, c)
-                    if not _color_close(nav_rgb, (255, 255, 255), tol=nav_white_tol):
+                    if not color_close(nav_rgb, (255, 255, 255), tol=nav_white_tol):
                         # 导航器判已填 → 画布二次确认(缩略图模糊可能把相邻格颜色渗入白格)
                         if not canvas_white(r, c):
                             greens.append((r, c))
@@ -295,29 +218,10 @@ class Driver:
             # 调色板可见性监控 + 红框位置动态更新（滚动后色块移动）
             if color_index is not None:
                 pal = self._locate_palette(shot)
-                visible = False
-                if pal is not None:
-                    # 直接采样找目标色块（比行范围匹配可靠，滚动后亦然）
-                    found = None
-                    for r, row in enumerate(pal.grid):
-                        for c, (px, py) in enumerate(row):
-                            bgr = pal.colors[r][c]
-                            if bgr is not None and _color_close(
-                                (bgr[2], bgr[1], bgr[0]), target_rgb, tol=18
-                            ):
-                                found = (px, py)
-                                break
-                        if found:
-                            break
-                    if found:
-                        visible = True
-                        if palette_pos_cb:
-                            px, py = found
-                            sw, sh = pal.swatch_w, pal.swatch_h
-                            palette_pos_cb((px + offx - sw // 2, py + offy - sh // 2,
-                                            px + offx + sw // 2, py + offy + sh // 2))
-                if not visible and palette_pos_cb:
-                    palette_pos_cb(None)  # 未找到清除红框
+                rect = find_swatch_rect(pal, target_rgb, offx, offy) if pal is not None else None
+                visible = rect is not None
+                if palette_pos_cb:
+                    palette_pos_cb(rect)  # None=未找到清除红框
                 if not visible and not warned_scroll:
                     if scroll_notice_cb:
                         scroll_notice_cb(False)
@@ -332,7 +236,7 @@ class Driver:
                 try:
                     self.debug.record(
                         shot, cur, nav_rect, grid_targets, target_rgb, default_rgb,
-                        greens, still, reds, offx, offy, self._frame_no,
+                        greens, still, [], offx, offy, self._frame_no,
                     )
                 except Exception as e:
                     print(f"[debug] 记录失败: {e}")
@@ -381,25 +285,25 @@ class Driver:
             for (r, c), tgt_idx in grid_targets.items():
                 tgt_rgb = self.palette.colors[tgt_idx]
                 if r in edge or c in edge or nav_rect is None:
-                    pts = _sample_cell_points(shot, cur, offx, offy, r, c)
+                    pts = sample_cell_points(shot, cur, offx, offy, r, c)
                     t_tol = int(self.palette.safe_tol(tgt_rgb, tgt_idx))
                     if t_tol >= 12 and not any(
-                        _color_close(p, tgt_rgb, tol=t_tol) for p in pts
+                        color_close(p, tgt_rgb, tol=t_tol) for p in pts
                     ):
                         if tgt_rgb != default_rgb or not any(
-                            _color_close(p, default_rgb, tol=18) for p in pts
+                            color_close(p, default_rgb, tol=18) for p in pts
                         ):
                             errors.setdefault(tgt_idx, []).append((r, c))
                 else:
                     nav_rgb = sample_cell_from_nav(shot, nav_rect, r, c)
-                    if _color_close(nav_rgb, (255, 255, 255), tol=22):
+                    if color_close(nav_rgb, (255, 255, 255), tol=22):
                         if tgt_rgb != default_rgb:
                             errors.setdefault(tgt_idx, []).append((r, c))
                         continue
-                    pts = _sample_cell_points(shot, cur, offx, offy, r, c)
+                    pts = sample_cell_points(shot, cur, offx, offy, r, c)
                     t_tol = int(self.palette.safe_tol(tgt_rgb, tgt_idx))
                     if t_tol >= 12 and not any(
-                        _color_close(p, tgt_rgb, tol=t_tol) for p in pts
+                        color_close(p, tgt_rgb, tol=t_tol) for p in pts
                     ):
                         errors.setdefault(tgt_idx, []).append((r, c))
 
@@ -411,24 +315,8 @@ class Driver:
                 first_idx = next(iter(errors))
                 tgt_rgb = self.palette.colors[first_idx]
                 pal = self._locate_palette(shot)
-                if pal is not None:
-                    found = None
-                    for r, row in enumerate(pal.grid):
-                        for c, (px, py) in enumerate(row):
-                            bgr = pal.colors[r][c]
-                            if bgr is not None and _color_close(
-                                (bgr[2], bgr[1], bgr[0]), tgt_rgb, tol=18
-                            ):
-                                found = (px, py, pal.swatch_w, pal.swatch_h)
-                                break
-                        if found:
-                            break
-                    if found:
-                        px, py, sw, sh = found
-                        palette_pos_cb((px + offx - sw // 2, py + offy - sh // 2,
-                                        px + offx + sw // 2, py + offy + sh // 2))
-                    else:
-                        palette_pos_cb(None)
+                palette_pos_cb(find_swatch_rect(pal, tgt_rgb, offx, offy)
+                               if pal is not None else None)
 
             time.sleep(0.5)
 

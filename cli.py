@@ -40,6 +40,65 @@ def _uid_exclude_cells(cfg: dict) -> set[tuple[int, int]]:
     return area_to_cells([tuple(a) for a in areas]) if areas else set()
 
 
+def _build_grid_targets(indices) -> dict:
+    """(24,24) 颜色索引矩阵 → {(r,c): 调色板索引}，全画布每格目标色。"""
+    return {(r, c): int(indices[r, c])
+            for r in range(indices.shape[0]) for c in range(indices.shape[1])}
+
+
+class _OverlaySink:
+    """把叠加层更新收敛为类方法，供 driver 检测循环回调（进度/提示/高亮）。"""
+
+    def __init__(self, ov, palette):
+        self.ov = ov
+        self.palette = palette
+        self.hexc = ""  # 当前颜色组 hex（滚动提示用，每轮循环设置）
+        self._last_err_count = -1
+
+    # ---- 填格阶段回调 ----
+    def progress(self, done, total):
+        print(f"    进度: {done}/{total}")
+        self.ov.set_progress(f"进度: {done}/{total}")
+        self.ov.update()
+
+    def scroll_notice(self, visible):
+        if not visible:
+            self.ov.set_notice(f"调色板中未找到颜色 {self.hexc}，请滚动调色板")
+        else:
+            self.ov.set_notice(None)
+        self.ov.update()
+
+    def pal_pos(self, rect):
+        self.ov.set_palette_highlight(rect)
+        self.ov.update()
+
+    def cells_state(self, states):
+        self.ov.set_cells_state(states)
+        self.ov.update()
+
+    # ---- 校验阶段回调 ----
+    def verify_state(self, errors):
+        if not errors:
+            if self._last_err_count != 0:
+                print("  校验通过! 全部颜色正确")
+                self._last_err_count = 0
+            self.ov.set_verify_errors({})
+        else:
+            total = sum(len(v) for v in errors.values())
+            if total != self._last_err_count:
+                print(f"  [!] 发现 {total} 格颜色异常:")
+                for idx, cells in errors.items():
+                    hx = f"#{self.palette.colors[idx][0]:02x}{self.palette.colors[idx][1]:02x}{self.palette.colors[idx][2]:02x}"
+                    print(f"      {hx}: {len(cells)} 格 {cells[:6]}{'...' if len(cells) > 6 else ''}")
+                self._last_err_count = total
+            self.ov.set_verify_errors(errors)
+        self.ov.update()
+
+    def verify_pal_pos(self, rect):
+        self.ov.set_palette_highlight(rect)
+        self.ov.update()
+
+
 def _skip_default_cells(plan, palette, cfg):
     """跳过画布默认色（白色）格子：画布本来就是白的，无需绘制。"""
     from core.plan import DrawPlan
@@ -108,8 +167,7 @@ def main():
 
         out_dir = args.debug_out or os.path.join(
             "output", "debug", datetime.datetime.now().strftime("%Y%m%d_%H%M%S"))
-        debug = DebugRecorder(out_dir, every_sec=args.debug_every,
-                              colors=list(palette.colors))
+        debug = DebugRecorder(out_dir, every_sec=args.debug_every, palette=palette)
 
     print("正在定位画布与调色板...")
     driver = Driver(palette, cfg, debug=debug)
@@ -141,10 +199,10 @@ def main():
 
     ov = Overlay(sw, sh, (canvas.left, canvas.top, canvas.right, canvas.bottom),
                  palette_rect, base_image_path=None, alpha=1.0)
+    sink = _OverlaySink(ov, palette)
 
     # 每格中心画目标色小块（白色默认色跳过）
-    grid_targets_all = {(r, c): int(indices[r, c]) for r in range(indices.shape[0]) for c in range(indices.shape[1])}
-    ov.set_targets(grid_targets_all, cfg["palette"]["colors"])
+    ov.set_targets(_build_grid_targets(indices), cfg["palette"]["colors"])
     ov.update()
     print("叠加层已启动（红框=调色板当前色，黄框=画布目标格子，可随时关闭本窗口结束）\n")
 
@@ -168,43 +226,17 @@ def main():
             elif step.kind == "fill_cells":
                 rgb = palette.colors[step.color_index]
                 total = len(step.cells)
-                hexc = f"#{rgb[0]:02x}{rgb[1]:02x}{rgb[2]:02x}"
+                sink.hexc = f"#{rgb[0]:02x}{rgb[1]:02x}{rgb[2]:02x}"
                 # 整组扫描：检测高亮格子是否都变为目标色（用户自由操作，程序只监控）
                 # 同时监控调色板可见性：目标颜色不在可见范围时在叠加层提示滚动
-                def scroll_notice(visible: bool):
-                    if not visible:
-                        ov.set_notice(f"调色板中未找到颜色 {hexc}，请滚动调色板")
-                    else:
-                        ov.set_notice(None)
-                    ov.update()
-
-                def pal_pos(rect):
-                    ov.set_palette_highlight(rect)  # 红框跟随滚动位置
-                    ov.update()
-
-                def progress(d, t):
-                    print(f"    进度: {d}/{t}")
-                    ov.set_progress(f"进度: {d}/{t}")
-                    ov.update()
-
-                def cells_state(states):
-                    ov.set_cells_state(states)
-                    ov.update()
-
-                # 全画布每格目标色索引（错误高亮检测用）
-                grid_targets = {}
-                for r in range(indices.shape[0]):
-                    for c in range(indices.shape[1]):
-                        grid_targets[(r, c)] = int(indices[r, c])
-
                 if driver.wait_for_group_filled(
                     canvas, step.cells, rgb, timeout=600,
-                    progress_cb=progress,
+                    progress_cb=sink.progress,
                     color_index=step.color_index,
-                    scroll_notice_cb=scroll_notice,
-                    palette_pos_cb=pal_pos,
-                    state_cb=cells_state,
-                    grid_targets=grid_targets,
+                    scroll_notice_cb=sink.scroll_notice,
+                    palette_pos_cb=sink.pal_pos,
+                    state_cb=sink.cells_state,
+                    grid_targets=_build_grid_targets(indices),
                 ):
                     ov.set_progress(None)
                     ov.update()
@@ -220,38 +252,10 @@ def main():
         sys.exit(130)
 
     # 全部完成后校验（持续轮询，调色板高亮实时跟踪）
-    grid_targets = {}
-    for r in range(indices.shape[0]):
-        for c in range(indices.shape[1]):
-            grid_targets[(r, c)] = int(indices[r, c])
     print()
-
-    last_err_count = [-1]  # mutable for closure
-
-    def verify_state(errors: dict):
-        if not errors:
-            if last_err_count[0] != 0:
-                print("  校验通过! 全部颜色正确")
-                last_err_count[0] = 0
-            ov.set_verify_errors({})
-        else:
-            total = sum(len(v) for v in errors.values())
-            if total != last_err_count[0]:
-                print(f"  [!] 发现 {total} 格颜色异常:")
-                for idx, cells in errors.items():
-                    hx = f"#{palette.colors[idx][0]:02x}{palette.colors[idx][1]:02x}{palette.colors[idx][2]:02x}"
-                    print(f"      {hx}: {len(cells)} 格 {cells[:6]}{'...' if len(cells)>6 else ''}")
-                last_err_count[0] = total
-            ov.set_verify_errors(errors)
-        ov.update()
-
-    def verify_pal_pos(rect):
-        ov.set_palette_highlight(rect)
-        ov.update()
-
-    driver.verify_and_wait(canvas, grid_targets,
-                           palette_pos_cb=verify_pal_pos,
-                           state_cb=verify_state)
+    driver.verify_and_wait(canvas, _build_grid_targets(indices),
+                           palette_pos_cb=sink.verify_pal_pos,
+                           state_cb=sink.verify_state)
     # 清除所有高亮标签，只保留画布边框(frame)和目标色(targets)
     for tag in ("hl", "cs", "pal_hl", "verify", "notice", "progress"):
         ov._del_tag(tag)
